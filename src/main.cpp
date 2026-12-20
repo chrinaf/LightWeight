@@ -2,8 +2,19 @@
  * ============================================================================
  *  Griffkraft-/Zugkraft-Trainer — ESP32 Firmware
  * ============================================================================
- *  Hardware:
- *    - SSD1306 128x64 OLED Display (I2C, Pins 22=SCL, 21=SDA)
+ * OLED – SDA	(DIN) => 8
+ *OLED – SCL (CLK) => 9
+ *HX711 – DOUT / DT	=>	0
+ *HX711 – SCK	=>	1
+ *Drehencoder – A / CLK	=>	4
+ *Drehencoder – B / DT	=>	5
+ *Drehencoder – Taster / SW	=>	6
+ *WS2812 NeoPixel – DIN	=>	7
+ *Piezo-Buzzer	=>	21 
+
+
+ * Hardware:
+ *    - SSD1327 128x128 OLED Display (I2C, Pins 9=SCL, 8=SDA)
  *    - HX711 Wägezellen-Verstärker (misst die gezogene/gehaltene Kraft)
  *    - Drehencoder mit Taster (Menünavigation)
  *    - 4x WS2812 NeoPixel LEDs (visuelles Feedback)
@@ -30,6 +41,7 @@
  */
 
 #include <Arduino.h>
+#include <cstring>
 #include <U8g2lib.h>
 #include <Wire.h>
 #include <AiEsp32RotaryEncoder.h>
@@ -45,7 +57,7 @@ Preferences preferences;
 
 // --- BUZZER SETUP ---
 // Pin definition for the piezo buzzer
-#define BUZZER_PIN 25
+#define BUZZER_PIN 21
 
 // Parameters for the 4-beep "workout finished" jingle (see playFinishBeeps()).
 // [OPTIMIZATION] Pulled out as named constants instead of magic numbers so the
@@ -57,7 +69,7 @@ Preferences preferences;
 
 // --- NEOPIXEL SETUP ---
 // Configuration for the addressable RGB LED strip
-#define LED_PIN 13
+#define LED_PIN 7
 #define NUM_LEDS 4
 Adafruit_NeoPixel pixels(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 // Cache array to track current LED colors. Prevents sending redundant data to LEDs.
@@ -65,8 +77,8 @@ uint32_t lastPixelState[4] = {0,0,0,0};
 
 // --- HX711 LOAD CELL SETUP ---
 // Pin definitions and object for the weight sensor amplifier
-#define LOADCELL_DOUT_PIN 34
-#define LOADCELL_SCK_PIN  33
+#define LOADCELL_DOUT_PIN 0
+#define LOADCELL_SCK_PIN  1
 
 // How often we *attempt* to pull a new raw sample from the HX711.
 #define LOADCELL_READ_INTERVAL_MS 50   // ~20 Hz polling
@@ -107,9 +119,9 @@ bool isCalibrated = false;          // [FIX] see setup(): replaces the old "offs
 
 // --- ROTARY ENCODER SETUP ---
 // Pin definitions for the dial (A/B pins for rotation, Button pin for clicks)
-#define ROTARY_ENCODER_A_PIN 27
-#define ROTARY_ENCODER_B_PIN 14
-#define ROTARY_ENCODER_BUTTON_PIN 12
+#define ROTARY_ENCODER_A_PIN 4
+#define ROTARY_ENCODER_B_PIN 5
+#define ROTARY_ENCODER_BUTTON_PIN 6
 #define ROTARY_ENCODER_STEPS 4
 
 AiEsp32RotaryEncoder rotaryEncoder = AiEsp32RotaryEncoder(
@@ -117,8 +129,8 @@ AiEsp32RotaryEncoder rotaryEncoder = AiEsp32RotaryEncoder(
 );
 
 // --- DISPLAY SETUP ---
-// Initialization of the 128x64 OLED display using I2C (Hardware Pins 22=SCL, 21=SDA)
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 22, 21);
+// Initialization of the 128x128 OLED display using I2C (Hardware Pins 9=SCL, 8=SDA)
+U8G2_SSD1327_WS_128X128_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 9, 8);
 
 // --- WIFI CREDENTIALS ---
 // [OPTIMIZATION] Named instead of a hardcoded literal inside manageWiFi().
@@ -148,14 +160,14 @@ const char* SUB_INC_EN[] = {"Weight", "Duration", "Back"};
 const char* SUB_PERF_DE[] = {"Test starten", "Ergebnis (Kurve)", "Leaderboard", "Zurueck"};
 const char* SUB_PERF_EN[] = {"Start Test", "Result (Curve)", "Leaderboard", "Back"};
 
-const char* SUB_CONN_DE[] = {"WLAN Status", "WLAN (An/Aus)", "Bluetooth (An/Aus)", "Zurueck"};
-const char* SUB_CONN_EN[] = {"WiFi Status", "WiFi (On/Off)", "Bluetooth (On/Off)", "Back"};
+const char* SUB_CONN_DE[] = {"WLAN Status", "WLAN", "Bluetooth", "Zurueck"};
+const char* SUB_CONN_EN[] = {"WiFi Status", "WiFi", "Bluetooth", "Back"};
 
-const char* SUB_BUZ_DE[] = {"Status", "Lautstaerke", "Zurueck"};
-const char* SUB_BUZ_EN[] = {"State", "Volume", "Back"};
+const char* SUB_BUZ_DE[] = {"Buzzer", "Lautstaerke", "Zurueck"};
+const char* SUB_BUZ_EN[] = {"Buzzer", "Volume", "Back"};
 
-const char* SUB_LED_DE[] = {"Status", "Farbschema", "Zurueck"};
-const char* SUB_LED_EN[] = {"State", "Color scheme", "Back"};
+const char* SUB_LED_DE[] = {"LED", "Farbschema", "Zurueck"};
+const char* SUB_LED_EN[] = {"LED", "Color scheme", "Back"};
 
 const char* ON_OFF_DE[] = {"Aus", "An"};
 const char* ON_OFF_EN[] = {"Off", "On"};
@@ -223,7 +235,8 @@ unsigned long lastLogicTime = 0;  // Timestamp of the last logic update
 // [FIX] A global flag that forces the display to redraw immediately.
 // This is used to perfectly synchronize the visual countdown with the 
 // buzzer beeps, eliminating any perceived lag.
-bool forceDisplayUpdate = false; 
+bool forceDisplayUpdate = false;
+bool previousDisplayValid = false; 
 
 // --- STATE MACHINE (UI STATES) ---
 // Defines every possible screen/menu in the application
@@ -232,10 +245,10 @@ enum AppState {
   ST_EDIT_WEIGHT, ST_EDIT_DURATION, ST_EDIT_PAUSE, ST_EDIT_SETS,
   ST_SUB_INCREASE, ST_EDIT_INC_WEIGHT, ST_EDIT_INC_DUR,
   ST_SUB_PERF, ST_PERF_START, ST_PERF_RESULTS, ST_PERF_LEADERBOARD,
-  ST_SUB_CONN, ST_EDIT_WLAN_STATE, ST_EDIT_BT_STATE, ST_CONN_STATUS,
-  ST_SUB_BUZZER, ST_EDIT_BUZ_STATE, ST_EDIT_BUZ_VOL,
-  ST_SUB_LED, ST_EDIT_LED_STATE, ST_EDIT_LED_SCHEME,
-  ST_EDIT_LANGUAGE, ST_EDIT_UNITS
+  ST_SUB_CONN, ST_CONN_STATUS,
+  ST_SUB_BUZZER, ST_EDIT_BUZ_VOL,
+  ST_SUB_LED, ST_EDIT_LED_SCHEME,
+  ST_EDIT_LANGUAGE
 };
 
 AppState currentState = ST_TOP_MENU; // Start application in the Top Menu
@@ -349,7 +362,7 @@ void loadSettings() {
 void manageWiFi() {
   if (valWlanState == 1 && WiFi.status() != WL_CONNECTED) {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  } else if (valWlanState == 0 && WiFi.status() == WL_CONNECTED) {
+  } else if (valWlanState == 0) {
     WiFi.disconnect(true);
     timeSynced = false;
   }
@@ -357,20 +370,34 @@ void manageWiFi() {
 
 // --- UI NAVIGATION HELPERS ---
 // Prepares the rotary encoder limits when entering an edit screen
+// Keep the hardware counter away from menu boundaries. Wrap in software.
+bool editingValue = false;
+bool wrapSelection = true;
+int selectionMin = 0, selectionMax = 0;
+long lastEncoderRaw = 0;
+
 void transitionToEdit(AppState newState, int currentValue, int minVal, int maxVal) {
   currentState = newState;
-  rotaryEncoder.setBoundaries(minVal, maxVal, false); // false = don't wrap around
-  rotaryEncoder.setEncoderValue(currentValue);
-  currentIndex = currentValue;
+  editingValue = true;
+  wrapSelection = (newState == ST_EDIT_LANGUAGE);
+  selectionMin = minVal;
+  selectionMax = maxVal;
+  currentIndex = constrain(currentValue, minVal, maxVal);
+  lastEncoderRaw = rotaryEncoder.readEncoder();
+  forceDisplayUpdate = true;
 }
 
-// Prepares the rotary encoder limits when returning to a list menu
 void transitionToMenu(AppState newState, int savedIndex, int numItems) {
   currentState = newState;
-  rotaryEncoder.setBoundaries(0, numItems - 1, true); // true = wrap around (0 to max back to 0)
-  rotaryEncoder.setEncoderValue(savedIndex);
-  currentIndex = savedIndex;
+  editingValue = false;
+  wrapSelection = true;
+  selectionMin = 0;
+  selectionMax = numItems - 1;
+  if (newState == ST_PERF_LEADERBOARD) selectionMax = MAX_LEADERBOARD - 4;
+  currentIndex = constrain(savedIndex, selectionMin, selectionMax);
+  lastEncoderRaw = rotaryEncoder.readEncoder();
   topIndex = 0;
+  forceDisplayUpdate = true;
 }
 
 // --- LOGIC HELPERS ---
@@ -437,7 +464,8 @@ void startPerformanceTest() {
 // --- ARDUINO SETUP ---
 void setup() {
   Serial.begin(115200);
-
+  
+  u8g2.setI2CAddress(0x3D * 2);
   u8g2.begin();
   u8g2.setBusClock(400000); // CRITICAL BOOST: Increases I2C speed to 400kHz for fast display updates
   u8g2.enableUTF8Print();   // Enables special characters (Umlaute)
@@ -447,6 +475,8 @@ void setup() {
   rotaryEncoder.begin();
   rotaryEncoder.setup(readEncoderISR);
   rotaryEncoder.disableAcceleration();
+  rotaryEncoder.setBoundaries(-1000000, 1000000, false);
+  rotaryEncoder.setEncoderValue(0);
 
   pinMode(BUZZER_PIN, OUTPUT);
 
@@ -491,9 +521,10 @@ void handleButtonClick() {
       case 3:
         // Execute Calibration (Tare) and return to menu immediately
         u8g2.clearBuffer();
-        u8g2.setCursor(10, 30);
-        u8g2.print(valLanguage == 0 ? "Waage wird genullt..." : "Taring scale...");
+        u8g2.setCursor(4, 58);
+        u8g2.print(valLanguage == 0 ? "Waage wird genullt" : "Taring scale...");
         u8g2.sendBuffer();
+        previousDisplayValid = false;
         scale.tare();
         loadcellOffset = scale.get_offset();
         preferences.begin("app_cfg", false);
@@ -520,7 +551,20 @@ void handleButtonClick() {
       case 6: transitionToMenu(ST_SUB_LED, 0, NUM_SUB_LED_ITEMS); break;
       case 7: transitionToMenu(ST_SUB_CONN, 0, NUM_SUB_CONN_ITEMS); break;
       case 8: transitionToEdit(ST_EDIT_LANGUAGE, valLanguage, 0, 1); break;
-      case 9: transitionToEdit(ST_EDIT_UNITS, valUnit, 0, 1); break;
+      case 9: {
+        // Toggle directly, preserving the existing weight conversion.
+        if (valUnit == 0) {
+          valWeight = (int)(valWeight * 2.20462 + 0.5);
+          valIncWeight = (int)(valIncWeight * 2.20462 + 0.5);
+        } else {
+          valWeight = (int)(valWeight / 2.20462 + 0.5);
+          valIncWeight = (int)(valIncWeight / 2.20462 + 0.5);
+        }
+        valUnit = 1 - valUnit;
+        weightFilterInitialized = false;
+        saveConfig();
+        break;
+      }
       case 10: transitionToMenu(ST_TOP_MENU, 4, NUM_TOP_ITEMS); break;
     }
   }
@@ -552,8 +596,8 @@ void handleButtonClick() {
   else if (currentState == ST_SUB_CONN) {
     subMenuIndex = currentIndex;
     if (currentIndex == 0) currentState = ST_CONN_STATUS;
-    else if (currentIndex == 1) transitionToEdit(ST_EDIT_WLAN_STATE, valWlanState, 0, 1);
-    else if (currentIndex == 2) transitionToEdit(ST_EDIT_BT_STATE, valBTState, 0, 1);
+    else if (currentIndex == 1) { valWlanState = !valWlanState; manageWiFi(); saveConfig(); }
+    else if (currentIndex == 2) { valBTState = !valBTState; saveConfig(); }
     else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
   }
   else if (currentState == ST_CONN_STATUS) {
@@ -567,13 +611,13 @@ void handleButtonClick() {
   }
   else if (currentState == ST_SUB_BUZZER) {
     subMenuIndex = currentIndex;
-    if (currentIndex == 0) transitionToEdit(ST_EDIT_BUZ_STATE, valBuzzerState, 0, 1);
+    if (currentIndex == 0) { valBuzzerState = !valBuzzerState; if (!valBuzzerState) noTone(BUZZER_PIN); saveConfig(); }
     else if (currentIndex == 1) transitionToEdit(ST_EDIT_BUZ_VOL, valBuzzerVol, 1, 5);
     else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
   }
   else if (currentState == ST_SUB_LED) {
     subMenuIndex = currentIndex;
-    if (currentIndex == 0) transitionToEdit(ST_EDIT_LED_STATE, valLEDState, 0, 1);
+    if (currentIndex == 0) { valLEDState = !valLEDState; saveConfig(); }
     else if (currentIndex == 1) transitionToEdit(ST_EDIT_LED_SCHEME, valLEDScheme, 0, 1);
     else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
   }
@@ -586,38 +630,17 @@ void handleButtonClick() {
     if (currentState == ST_EDIT_SETS) valSets = currentIndex;
     if (currentState == ST_EDIT_LANGUAGE) valLanguage = currentIndex;
 
-    if (currentState == ST_EDIT_WLAN_STATE) {
-      valWlanState = currentIndex;
-      manageWiFi(); // Trigger connection attempt immediately if turned ON
-    }
-    if (currentState == ST_EDIT_BT_STATE) valBTState = currentIndex;
-
-    // Automatically convert weights if user toggles between kg and lbs
-    if (currentState == ST_EDIT_UNITS && valUnit != currentIndex) {
-      if (currentIndex == 1) { // Changed to lbs
-        valWeight = (int)(valWeight * 2.20462 + 0.5);
-        valIncWeight = (int)(valIncWeight * 2.20462 + 0.5);
-      } else {                 // Changed to kg
-        valWeight = (int)(valWeight / 2.20462 + 0.5);
-        valIncWeight = (int)(valIncWeight / 2.20462 + 0.5);
-      }
-      valUnit = currentIndex;
-    }
-
     if (currentState == ST_EDIT_INC_WEIGHT) valIncWeight = currentIndex;
     if (currentState == ST_EDIT_INC_DUR) valIncDuration = currentIndex;
-    if (currentState == ST_EDIT_BUZ_STATE) valBuzzerState = currentIndex;
     if (currentState == ST_EDIT_BUZ_VOL) valBuzzerVol = currentIndex;
-    if (currentState == ST_EDIT_LED_STATE) valLEDState = currentIndex;
     if (currentState == ST_EDIT_LED_SCHEME) valLEDScheme = currentIndex;
 
     saveConfig(); // [FIX] was saveSettings() — only the config changed, not the leaderboard
 
     // Route user back to the correct submenu
     if (currentState == ST_EDIT_INC_WEIGHT || currentState == ST_EDIT_INC_DUR) transitionToMenu(ST_SUB_INCREASE, subMenuIndex, NUM_SUB_INC_ITEMS);
-    else if (currentState == ST_EDIT_BUZ_STATE || currentState == ST_EDIT_BUZ_VOL) transitionToMenu(ST_SUB_BUZZER, subMenuIndex, NUM_SUB_BUZ_ITEMS);
-    else if (currentState == ST_EDIT_LED_STATE || currentState == ST_EDIT_LED_SCHEME) transitionToMenu(ST_SUB_LED, subMenuIndex, NUM_SUB_LED_ITEMS);
-    else if (currentState == ST_EDIT_WLAN_STATE || currentState == ST_EDIT_BT_STATE) transitionToMenu(ST_SUB_CONN, subMenuIndex, NUM_SUB_CONN_ITEMS);
+    else if (currentState == ST_EDIT_BUZ_VOL) transitionToMenu(ST_SUB_BUZZER, subMenuIndex, NUM_SUB_BUZ_ITEMS);
+    else if (currentState == ST_EDIT_LED_SCHEME) transitionToMenu(ST_SUB_LED, subMenuIndex, NUM_SUB_LED_ITEMS);
     else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
   }
 }
@@ -761,6 +784,7 @@ void updatePerformanceTestLogic() {
 void updateLEDs() {
   if (valLEDState == 0) { // Global LED killswitch
     pixels.clear(); pixels.show();
+    for (int i = 0; i < NUM_LEDS; i++) lastPixelState[i] = 0;
     return;
   }
 
@@ -835,78 +859,129 @@ void updateLEDs() {
 }
 
 // --- DISPLAY RENDERERS ---
-// Renders the specific layout for an active training session
-void drawTrainingScreen() {
-  const char* unitStr = (valUnit == 0) ? "kg" : "lbs";
-  int targetW = getTargetWeightForSet(currentSet);
-  int displaySecs = (timeRemainingMs + 999) / 1000; // Round up so 0.9s displays as "1s"
-  if (displaySecs < 0) displaySecs = 0;
-
-  u8g2.setCursor(0, 12);
-  if (currentTrainingPhase != TR_FINISHED) {
-    u8g2.print(valLanguage == 0 ? "Satz " : "Set ");
-    u8g2.print(currentSet); u8g2.print(" / "); u8g2.print(valSets);
-  } else {
-    u8g2.print(valLanguage == 0 ? "TRAINING BEENDET!" : "WORKOUT COMPLETE!");
-  }
-
-  u8g2.setCursor(0, 28);
-  u8g2.print("Ist: "); u8g2.print(currentWeight, 1); u8g2.print(unitStr);
-  u8g2.print(" | "); u8g2.print(targetW); u8g2.print(unitStr);
-
-  u8g2.setCursor(0, 48);
-  if (currentTrainingPhase == TR_WORK) {
-    // [FIX] Uses the same isHoldingTarget() check as the actual countdown
-    // logic now, instead of a separate strict ">= targetW" comparison —
-    // previously these two could disagree (timer ticking while the screen
-    // still said "HOLD WEIGHT!", or vice versa).
-    if (isHoldingTarget(currentWeight, targetW)) {
-      u8g2.print(valLanguage == 0 ? "Halten: " : "Hold: ");
-      u8g2.print(displaySecs); u8g2.print(" s");
-    } else {
-      u8g2.print(valLanguage == 0 ? "GEWICHT HALTEN!" : "HOLD WEIGHT!");
-    }
-  }
-  else if (currentTrainingPhase == TR_PAUSE) {
-    u8g2.print(valLanguage == 0 ? "Pause: " : "Rest: ");
-    u8g2.print(displaySecs); u8g2.print(" s");
-  }
-  else {
-    u8g2.print(valLanguage == 0 ? "Gut gemacht!" : "Great job!");
-  }
-
-  u8g2.setCursor(0, 62);
-  u8g2.print(valLanguage == 0 ? "(Klick = Beenden)" : "(Click = Exit)");
+const char* weightUnit() { return UNIT_OPT[valUnit]; }
+const char* onOff(int value) { return value ? "on" : "off"; }
+String quantity(int value, const char* unit) { return String(value) + " " + unit; }
+void centered(const String& text, int y) {
+  int x = (128 - (int)u8g2.getUTF8Width(text.c_str())) / 2;
+  u8g2.drawUTF8(x < 0 ? 0 : x, y, text.c_str());
 }
-
-// Generic renderer for scrollable menus (up to 4 items visible at a time)
+void heading(const char* text) {
+  u8g2.setFont(u8g2_font_6x12_te);
+  centered(text, 12); u8g2.drawHLine(0, 16, 128);
+}
+void footer(const char* text) {
+  u8g2.setFont(u8g2_font_6x12_te);
+  u8g2.drawHLine(0, 111, 128); centered(text, 124);
+}
+void drawTrainingScreen() {
+  int targetW = getTargetWeightForSet(currentSet);
+  int secs = (timeRemainingMs + 999) / 1000;
+  if (secs < 0) secs = 0;
+  heading(valLanguage == 0 ? "TRAINING" : "WORKOUT");
+  centered(String(valLanguage == 0 ? "Satz " : "Set ") + currentSet + " / " + valSets, 30);
+  centered(String(valLanguage == 0 ? "Soll: " : "Target: ") + quantity(targetW, weightUnit()), 44);
+  u8g2.setFont(u8g2_font_9x15_te);
+  centered(String(currentWeight, 1) + " " + weightUnit(), 63);
+  u8g2.setFont(u8g2_font_6x12_te);
+  if (currentTrainingPhase == TR_FINISHED) {
+    centered(valLanguage == 0 ? "Training beendet!" : "Workout complete!", 85);
+    centered(valLanguage == 0 ? "Gut gemacht!" : "Great job!", 103);
+  } else {
+    centered(currentTrainingPhase == TR_PAUSE ? (valLanguage == 0 ? "Pause" : "Rest") :
+      (isHoldingTarget(currentWeight, targetW) ? (valLanguage == 0 ? "Halten" : "Hold") : (valLanguage == 0 ? "GEWICHT HALTEN!" : "HOLD WEIGHT!")), 79);
+    u8g2.setFont(u8g2_font_9x15_te); centered(quantity(secs, "s"), 101);
+  }
+  footer(valLanguage == 0 ? "Klick = Beenden" : "Click = Exit");
+}
+String menuValue(int i) {
+  switch (currentState) {
+    case ST_MAIN_MENU:
+      switch(i) {
+        case 0: return quantity(valWeight, weightUnit());
+        case 1: return quantity(valDuration, "s");
+        case 2: return quantity(valPause, "s");
+        case 3: return quantity(valSets, valLanguage == 0 ? "Wdh." : "reps");
+        case 5: return onOff(valBuzzerState);
+        case 6: return onOff(valLEDState);
+        case 7: return String(onOff(valWlanState)) + "/" + onOff(valBTState);
+        case 8: return LANG_OPT[valLanguage];
+        case 9: return weightUnit();
+      } break;
+    case ST_SUB_INCREASE:
+      if(i == 0) return quantity(valIncWeight, weightUnit());
+      if(i == 1) return quantity(valIncDuration, "s"); break;
+    case ST_SUB_BUZZER:
+      if(i == 0) return onOff(valBuzzerState);
+      if(i == 1) return String(valBuzzerVol) + "/5"; break;
+    case ST_SUB_LED:
+      if(i == 0) return onOff(valLEDState);
+      if(i == 1) return valLEDScheme ? (valLanguage == 0 ? "FB" : "CB") : "Std."; break;
+    case ST_SUB_CONN:
+      if(i == 0) return WiFi.status() == WL_CONNECTED ? "OK" : "--";
+      if(i == 1) return onOff(valWlanState);
+      if(i == 2) return onOff(valBTState); break;
+    default: break;
+  }
+  return "";
+}
 void drawListMenu(const char** menuItems, int numItems) {
-  const int VISIBLE_ROWS = 4;
-  // Handle scrolling window math
+  const int VISIBLE_ROWS = 7;
+  const char* title = "MENU";
+  switch(currentState) {
+    case ST_MAIN_MENU: title = valLanguage == 0 ? "Einstellungen" : "Settings"; break;
+    case ST_SUB_INCREASE: title = valLanguage == 0 ? "Erhoehung" : "Increase"; break;
+    case ST_SUB_BUZZER: title = "Buzzer"; break;
+    case ST_SUB_LED: title = "LED"; break;
+    case ST_SUB_CONN: title = "WLAN / BT"; break;
+    case ST_SUB_PERF: title = valLanguage == 0 ? "Leistungstest" : "Performance test"; break;
+    default: break;
+  }
+  heading(title);
   if (currentIndex < topIndex) topIndex = currentIndex;
   else if (currentIndex >= topIndex + VISIBLE_ROWS) topIndex = currentIndex - VISIBLE_ROWS + 1;
-
-  for (int i = 0; i < VISIBLE_ROWS; i++) {
-    int itemIdx = topIndex + i;
-    if (itemIdx >= numItems) break;
-
-    int yPos = (i + 1) * 16;
-    if (itemIdx == currentIndex) {
-      // Highlight selected row with inverted colors
-      u8g2.setDrawColor(1);
-      u8g2.drawBox(0, yPos - 13, 128, 16);
-      u8g2.setDrawColor(0);
-      u8g2.setCursor(4, yPos - 3);
-      u8g2.print("> "); u8g2.print(menuItems[itemIdx]);
-      u8g2.setDrawColor(1); // Reset to default draw color
-    } else {
-      u8g2.setCursor(4, yPos - 3);
-      u8g2.print("  "); u8g2.print(menuItems[itemIdx]);
-    }
+  for (int i = 0; i < VISIBLE_ROWS && topIndex+i < numItems; i++) {
+    int idx = topIndex+i, y = 18+i*15;
+    String value = menuValue(idx), label = menuItems[idx];
+    int vx = 125 - u8g2.getUTF8Width(value.c_str());
+    while (label.length() && u8g2.getUTF8Width(label.c_str()) > (value.length() ? vx-7 : 121)) label.remove(label.length()-1);
+    if(idx == currentIndex) { u8g2.drawBox(0,y,128,15); u8g2.setDrawColor(0); }
+    u8g2.drawUTF8(3,y+11,label.c_str());
+    if(value.length()) u8g2.drawUTF8(vx,y+11,value.c_str());
+    u8g2.setDrawColor(1);
+  }
+}
+String editValue() {
+  switch(currentState) {
+    case ST_EDIT_WEIGHT: case ST_EDIT_INC_WEIGHT: return quantity(currentIndex, weightUnit());
+    case ST_EDIT_DURATION: case ST_EDIT_PAUSE: case ST_EDIT_INC_DUR: return quantity(currentIndex,"s");
+    case ST_EDIT_SETS: return quantity(currentIndex,valLanguage == 0 ? "Wdh." : "reps");
+    case ST_EDIT_LANGUAGE: return LANG_OPT[currentIndex];
+    case ST_EDIT_LED_SCHEME: return valLanguage == 0 ? LED_SCHEME_DE[currentIndex] : LED_SCHEME_EN[currentIndex];
+    case ST_EDIT_BUZ_VOL: return String(currentIndex) + "/5";
+    default: return String(currentIndex);
   }
 }
 
 // --- MAIN ARDUINO LOOP ---
+// U8g2 full buffer: 16 x 16 tiles, 8 bytes per tile.
+uint8_t previousDisplay[2048];
+void flushDisplayChanges() {
+  uint8_t* buffer = u8g2.getBufferPtr();
+  if (!previousDisplayValid) {
+    u8g2.sendBuffer();
+    previousDisplayValid = true;
+  } else {
+    // Full-width tile bands preserve SSD1327 addressing and reduce I2C traffic.
+    for (int row = 0; row < 16;) {
+      if (memcmp(buffer + row * 128, previousDisplay + row * 128, 128) == 0) { row++; continue; }
+      int first = row++;
+      while (row < 16 && memcmp(buffer + row * 128, previousDisplay + row * 128, 128) != 0) row++;
+      u8g2.updateDisplayArea(0, first, 16, row - first);
+    }
+  }
+  memcpy(previousDisplay, buffer, sizeof(previousDisplay));
+}
 unsigned long lastDisplayUpdate = 0;
 const unsigned long DISPLAY_INTERVAL = 100; // 10 FPS screen refresh to save CPU overhead
 
@@ -931,8 +1006,31 @@ void loop() {
   }
 
   // 3. Process UI Inputs
-  if (rotaryEncoder.encoderChanged()) currentIndex = rotaryEncoder.readEncoder();
-  if (rotaryEncoder.isEncoderButtonClicked()) handleButtonClick();
+  long raw = rotaryEncoder.readEncoder();
+  long delta = raw - lastEncoderRaw;
+  lastEncoderRaw = raw;
+  if (delta != 0) {
+    // Ignore rotation on screens that do not use a selection.
+    if (currentState != ST_TRAINING && currentState != ST_SCALE_READ &&
+        currentState != ST_PERF_START && currentState != ST_PERF_RESULTS &&
+        currentState != ST_CONN_STATUS) {
+      long next = currentIndex + (editingValue ? -delta : delta);
+      if (wrapSelection) {
+        long count = selectionMax - selectionMin + 1;
+        next = selectionMin + ((next - selectionMin) % count + count) % count;
+      } else {
+        next = constrain(next, (long)selectionMin, (long)selectionMax);
+      }
+      if (next != currentIndex) {
+        currentIndex = next;
+        forceDisplayUpdate = true;
+      }
+    }
+  }
+  if (rotaryEncoder.isEncoderButtonClicked()) {
+    handleButtonClick();
+    forceDisplayUpdate = true;
+  }
 
   // 4. Update core logic based on current screen.
   // Deliberately NOT gated behind the display-refresh interval below —
@@ -943,12 +1041,17 @@ void loop() {
 
   // 5. Update UI (Display & LEDs) at restricted interval (10 FPS) OR
   // if forced by a synchronized logic event (e.g. buzzer played)
-  if (millis() - lastDisplayUpdate >= DISPLAY_INTERVAL || forceDisplayUpdate) {
+  // Static menus only redraw on input. Live screens keep their timed refresh.
+  bool liveScreen = currentState == ST_TRAINING || currentState == ST_SCALE_READ ||
+                    currentState == ST_PERF_START || currentState == ST_CONN_STATUS ||
+                    currentState == ST_SUB_CONN;
+  if ((liveScreen && millis() - lastDisplayUpdate >= DISPLAY_INTERVAL) || forceDisplayUpdate) {
     lastDisplayUpdate = millis();
     forceDisplayUpdate = false; // Reset the manual trigger
 
     updateLEDs();
     u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_6x12_te);
 
     // Select the correct render path depending on application state
     switch (currentState) {
@@ -966,11 +1069,10 @@ void loop() {
 
       // Live Scale Display
       case ST_SCALE_READ:
-        u8g2.setCursor(0, 15); u8g2.print(valLanguage == 0 ? "WAAGE:" : "SCALE:");
+        heading(valLanguage == 0 ? "WAAGE" : "SCALE");
         u8g2.setFont(u8g2_font_9x15_te);
-        u8g2.setCursor(10, 40); u8g2.print(currentWeight, 1); u8g2.print(valUnit == 0 ? " kg" : " lbs");
-        u8g2.setFont(u8g2_font_6x12_te);
-        u8g2.setCursor(0, 60); u8g2.print(valLanguage == 0 ? "(Klick = Zurueck)" : "(Click = Back)");
+        centered(String(currentWeight, 1) + " " + weightUnit(), 70);
+        footer(valLanguage == 0 ? "Klick = Zurueck" : "Click = Back");
         break;
 
       // WiFi/BT Connection Status Screen
@@ -986,7 +1088,7 @@ void loop() {
           if (valWlanState == 1) u8g2.print(valLanguage == 0 ? "Verbinde..." : "Connecting...");
           else u8g2.print(valLanguage == 0 ? "WLAN ist AUS" : "WiFi is OFF");
         }
-        u8g2.setCursor(0, 60); u8g2.print(valLanguage == 0 ? "(Klick = Zurueck)" : "(Click = Back)");
+        footer(valLanguage == 0 ? "Klick = Zurueck" : "Click = Back");
         break;
 
       // Performance Test Action Screen (Countdown & Tracking)
@@ -996,27 +1098,29 @@ void loop() {
           u8g2.setFont(u8g2_font_9x15_te);
           // [FIX] Both language branches previously printed the identical
           // English text ("START IN: ") — the ternary had no effect.
-          u8g2.setCursor(30, 35); u8g2.print(valLanguage == 0 ? "START IN: " : "START IN: "); u8g2.print(cd);
+          centered("START IN", 40); centered(quantity(cd, "s"), 76);
           u8g2.setFont(u8g2_font_6x12_te);
         } else { // Render live pull stats
           // [FIX] The whole live-tracking screen previously ignored
           // valLanguage too — now consistent with the rest of the app.
           u8g2.setCursor(0, 15); u8g2.print(valLanguage == 0 ? "ZIEHEN!" : "PULL!");
-          u8g2.setCursor(0, 30); u8g2.print(valLanguage == 0 ? "Aktuell: " : "Current: "); u8g2.print(currentWeight, 1);
-          u8g2.setCursor(0, 45); u8g2.print("Max: "); u8g2.print(perfMaxWeight, 1);
-          u8g2.setCursor(0, 60); u8g2.print(valLanguage == 0 ? "(Klick = Stopp)" : "(Click = Stop)");
+          centered(valLanguage == 0 ? "Aktuell" : "Current", 34);
+           u8g2.setFont(u8g2_font_9x15_te); centered(String(currentWeight, 1) + " " + weightUnit(), 56);
+           u8g2.setFont(u8g2_font_6x12_te);
+          centered(String("Max: ") + String(perfMaxWeight, 1) + " " + weightUnit(), 84);
+          footer(valLanguage == 0 ? "Klick = Stopp" : "Click = Stop");
         }
         break;
 
       // Performance Test Graph Screen
       case ST_PERF_RESULTS:
-        u8g2.setCursor(0, 10); u8g2.print("Max: "); u8g2.print(perfMaxWeight, 1); u8g2.print(valUnit == 0 ? "kg" : "lb");
+        u8g2.setCursor(0, 10); u8g2.print("Max: "); u8g2.print(perfMaxWeight, 1); u8g2.print(valUnit == 0 ? " kg" : " lbs");
         if (perfMaxWeight > 0) {
           // Iterate over recorded points and draw lines between them to form a graph
           for(int i = 1; i < perfCurveCount; i++) {
-            // Map values: Max Y height is 50px (drawn bottom-up, hence 63 - y)
-            int y1 = 63 - (int)((perfCurve[i-1] / perfMaxWeight) * 50.0);
-            int y2 = 63 - (int)((perfCurve[i] / perfMaxWeight) * 50.0);
+            // Map values: Max Y height is 90px (drawn bottom-up)
+            int y1 = 108 - (int)((perfCurve[i-1] / perfMaxWeight) * 90.0);
+            int y2 = 108 - (int)((perfCurve[i] / perfMaxWeight) * 90.0);
             u8g2.drawLine(i-1, y1, i, y2); // X-axis spans 0 to 127 pixels (1 point per pixel)
           }
         }
@@ -1026,22 +1130,18 @@ void loop() {
       case ST_PERF_LEADERBOARD:
         {
           u8g2.setCursor(0, 12); u8g2.print("LEADERBOARD");
-          int maxIdx = MAX_LEADERBOARD - 2; // Subtract 2 since we render 2 items per page
-          if(maxIdx < 0) maxIdx = 0;
-          if(currentIndex > maxIdx) { currentIndex = maxIdx; rotaryEncoder.setEncoderValue(currentIndex); }
-          if(currentIndex < 0) { currentIndex = 0; rotaryEncoder.setEncoderValue(currentIndex); }
 
-          // Render two entries per page
-          for(int i = 0; i < 2; i++) {
+          // Render four entries per page
+          for(int i = 0; i < 4; i++) {
             int p = currentIndex + i;
             if(p >= MAX_LEADERBOARD || leaderboard[p].maxWeight <= 0) break; // End of list
 
-            int yBase = 32 + (i * 22);
+            int yBase = 29 + (i * 25);
 
             // Render Rank & Weight
             u8g2.setCursor(0, yBase);
             u8g2.print(p+1); u8g2.print(". ");
-            u8g2.print(leaderboard[p].maxWeight, 1); u8g2.print(valUnit == 0 ? "kg" : "lb");
+            u8g2.print(leaderboard[p].maxWeight, 1); u8g2.print(valUnit == 0 ? " kg" : " lbs");
 
             // Render Date & Time under the weight
             u8g2.setCursor(18, yBase + 11);
@@ -1058,23 +1158,19 @@ void loop() {
         break;
 
       default:
-        // Fallback renderer for all individual Value-Edit screens (e.g. changing weight)
-        u8g2.setCursor(0, 15); u8g2.print(valLanguage == 0 ? "Wert:" : "Value:");
-        u8g2.setCursor(10, 40); u8g2.print("<  ");
-        // Print specific textual representation instead of raw integer if applicable
-        if (currentState == ST_EDIT_WLAN_STATE || currentState == ST_EDIT_BT_STATE) u8g2.print(valLanguage == 0 ? ON_OFF_DE[currentIndex] : ON_OFF_EN[currentIndex]);
-        else if (currentState == ST_EDIT_UNITS) u8g2.print(UNIT_OPT[currentIndex]);
-        else if (currentState == ST_EDIT_LANGUAGE) u8g2.print(LANG_OPT[currentIndex]);
-        else u8g2.print(currentIndex);
-        u8g2.print("  >");
-        u8g2.setCursor(0, 60); u8g2.print(valLanguage == 0 ? "(Klicken = Speichern)" : "(Click = Save)");
+        heading(valLanguage == 0 ? "Wert einstellen" : "Edit value");
+        u8g2.setFont(u8g2_font_9x15_te);
+        centered(editValue(), 65);
+        u8g2.setFont(u8g2_font_6x12_te);
+        centered("<             >", 85);
+        footer(valLanguage == 0 ? "Klick = Speichern" : "Click = Save");
         break;
     }
-    // Push visual buffer to display hardware
-    u8g2.sendBuffer();
+    // Push only changed display areas.
+    flushDisplayChanges();
   }
 
-  // CRITICAL FIX: Forces the CPU to pause for 10ms. This prevents the FreeRTOS loop
-  // from consuming 100% CPU, allowing the Wokwi simulator to run at native 1x speed.
-  delay(10);
+  // Yield to FreeRTOS without adding a 10 ms input polling delay.
+  delay(1);
 }
+//test comment
