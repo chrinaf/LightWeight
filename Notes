@@ -12,6 +12,18 @@ entferne rohdatenmessung
 ändere limit für die steigerung je satz. auf 30 kg und 30 sekunden
 --------------------------bis hierhin erledigt
 
+
 zeige in der app klar an welcher tab ausgewählt ist. das ist nicht ofensichtlich aktuell
 größe reduzieren um ota updates zu ermöglichen. alternativ könnte auch ein aderes esp32 board genutzt werden. Wlan wird nicht wirklich benötigt außer für das Datum und die Uhrzeit, evtl. kann man das weglassen
-Die weiteren Lizenzprüfungen für den späteren Vertrieb sind in LIZENZEN.md dokumentiert. Eine vollständige kommerzielle Freigabe steht noch aus.
+WLAN Zugang einstellen in esp32 oder app?
+Ändere gelb in blau beim farbchema, wenn gewicht zu hoch
+buzzer geht ist aber sehr leise auch auf höchster stufe
+
+-----------------------
+im menü, statt uhrzeit = ok, zeige die zeit selbst an
+wenn in den einstellungen nur zwei mögliche werte wählbar sind, wechsle zwischen den beiden, statt das drehrad zu verwenden. 
+statt "plan bearbeiten" in der App, nenne es einstellungen ändern
+speichere die kurven für alle leaderboard einträge, falls das nicht zu viel speicher benötigt. übertrage die kurven auch in die app. bei klick auf einen eintrag, zeige die kurve an.
+---------------
+
+löschen von leaderboardeinträgen soll möglich sein.

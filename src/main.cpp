@@ -18,8 +18,8 @@
  *    - HX711 Wägezellen-Verstärker (misst die gezogene/gehaltene Kraft)
  *    - Drehencoder mit Taster (Menünavigation)
  *    - 4x WS2812 NeoPixel LEDs (visuelles Feedback)
- *    - Passiver Piezo-Buzzer
- *    - WiFi (NTP-Zeitsynchronisation für Leaderboard-Zeitstempel)
+ *    - Aktiver 5V-Buzzer (externer Treiber)
+ *    - BLE-Zeitsynchronisation für Leaderboard-Zeitstempel
  *
  *  Kurzüberblick:
  *    Das Gerät führt ein isometrisches Halte-Training durch: Der Nutzer zieht
@@ -44,23 +44,17 @@
 #include <cstring>
 #include <U8g2lib.h>
 #include <Wire.h>
-#include <AiEsp32RotaryEncoder.h>
+#include <soc/soc.h>
+#include <soc/gpio_reg.h>
+#include <driver/ledc.h>
+#include <esp_timer.h>
 #include <Preferences.h>
 #include <Adafruit_NeoPixel.h>
-#include <WiFi.h>
+#include <sys/time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
+#include <NimBLEDevice.h>
 #include <cmath>
-#ifndef WIFI_SSID
-#define WIFI_SSID "FRITZ!Box 6670 LW"
-#endif
-#ifndef WIFI_PASSWORD
-#define WIFI_PASSWORD "29237965469014890733"
-#endif
 #include <time.h>
 #include "HX711.h"
 
@@ -117,11 +111,6 @@ uint32_t lastPixelState[4] = {0,0,0,0};
 // without ever blocking longer than a single HX711 conversion.
 #define LOADCELL_SMOOTHING_ALPHA 0.35f // 0..1: lower = smoother but slower to react
 
-// [FIX] Small hysteresis so sensor noise near the target doesn't pause the
-// hold-timer. 0.95 = weight counts as "held" from 95% of the target upward.
-// Tune this to taste: 1.0 restores the old strict behavior, lower values
-// are more forgiving.
-#define WEIGHT_HOLD_TOLERANCE 0.95f
 
 HX711 scale;
 float currentWeight = 0.0;          // Smoothed weight, in the currently selected unit (kg or lbs)
@@ -137,19 +126,48 @@ bool isCalibrated = false;          // [FIX] see setup(): replaces the old "offs
 #define ROTARY_ENCODER_BUTTON_PIN 6
 #define ROTARY_ENCODER_STEPS 4
 
-AiEsp32RotaryEncoder rotaryEncoder = AiEsp32RotaryEncoder(
-  ROTARY_ENCODER_B_PIN, ROTARY_ENCODER_A_PIN, ROTARY_ENCODER_BUTTON_PIN, -1, ROTARY_ENCODER_STEPS
-);
+// Count complete four-edge Gray cycles. A reversal cancels partial motion.
+namespace Dial {
+volatile long position=0;
+volatile int prev=0, edges=0;
+int IRAM_ATTR phase() {
+  uint32_t pins=REG_READ(GPIO_IN_REG);
+  int a=(pins >> ROTARY_ENCODER_A_PIN)&1;
+  int b=(pins >> ROTARY_ENCODER_B_PIN)&1;
+  return (b<<1) | (a^b); // 00, 10, 11, 01
+}
+void IRAM_ATTR edge() {
+  int now=phase(), delta=(now-prev+4)%4;
+  prev=now;
+  if (delta==2) edges=0;
+  else if (delta==1) ++edges;
+  else if (delta==3) --edges;
+  if (edges>=4) { ++position; edges=0; }
+  if (edges<=-4) { --position; edges=0; }
+}
+void begin() {
+  pinMode(ROTARY_ENCODER_A_PIN,INPUT_PULLUP);
+  pinMode(ROTARY_ENCODER_B_PIN,INPUT_PULLUP);
+  pinMode(ROTARY_ENCODER_BUTTON_PIN,INPUT_PULLUP);
+  prev=phase();
+  attachInterrupt(ROTARY_ENCODER_A_PIN,edge,CHANGE);
+  attachInterrupt(ROTARY_ENCODER_B_PIN,edge,CHANGE);
+}
+long readEncoder() { return position; }
+bool isEncoderButtonClicked() {
+  static bool raw=false,stable=false;
+  static uint32_t since=0;
+  bool down=digitalRead(ROTARY_ENCODER_BUTTON_PIN)==LOW;
+  if(raw!=down) { raw=down; since=millis(); }
+  if(stable==raw || uint32_t(millis()-since)<24) return false;
+  stable=raw;
+  return stable;
+}
+}
 
 // --- DISPLAY SETUP ---
 // Initialization of the 128x128 OLED display using I2C (Hardware Pins 9=SCL, 8=SDA)
 U8G2_SSD1327_WS_128X128_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 9, 8);
-
-// --- WIFI CREDENTIALS ---
-// [OPTIMIZATION] Named instead of a hardcoded literal inside manageWiFi().
-// NOTE: "Wokwi-GUEST" is the free open network provided by the Wokwi
-// simulator. Replace these with your real WiFi credentials before flashing
-// this to physical hardware.
 
 
 // --- LANGUAGES & TEXT ARRAYS ---
@@ -161,9 +179,9 @@ const char* TOP_MENU_EN[] = {"Start Training", "Scale", "Performance test", "Cal
 const int NUM_TOP_ITEMS = 5;
 
 // SETTINGS MENU (Main Menu)
-const char* MAIN_MENU_DE[] = {"Gewicht", "Dauer", "Pause", "Saetze", "Gew. +", "Zeit +", "Buzzer", "Lautstaerke", "LED", "LED-Schema", "WLAN", "BLE", "Sprache", "Einheiten", "Zurueck"};
-const char* MAIN_MENU_EN[] = {"Weight", "Duration", "Pause", "Sets", "Weight +", "Time +", "Buzzer", "Volume", "LED", "LED scheme", "WiFi", "BLE", "Language", "Units", "Back"};
-const int NUM_MAIN_ITEMS = 15;
+const char* MAIN_MENU_DE[] = {"Gewicht", "Dauer", "Pause", "Saetze", "Gew. +", "Zeit +", "Buzzer", "Lautstaerke", "LED", "LED-Schema", "Uhrzeit", "BLE", "Sprache", "Einheiten", "Timer", "Toleranz", "Zurueck"};
+const char* MAIN_MENU_EN[] = {"Weight", "Duration", "Pause", "Sets", "Weight +", "Time +", "Buzzer", "Volume", "LED", "LED scheme", "Clock", "BLE", "Language", "Units", "Timer", "Tolerance", "Back"};
+const int NUM_MAIN_ITEMS = 17;
 
 // SUBMENUS
 const char* SUB_INC_DE[] = {"Gewicht", "Dauer", "Zurueck"};
@@ -213,9 +231,14 @@ int valBuzzerState = 1;
 int valBuzzerVol = 3;
 int valLEDState = 1;
 int valLEDScheme = 0;
-int valWlanState = 0;
+
 int valBTState = 0;
 int valUnit = 0;
+int valFreeRun=0, valTolerance=10;
+uint32_t lastFresh=0, warningSince=0;
+bool planWarning=false;
+bool sensorFresh() { return weightFilterInitialized && uint32_t(millis()-lastFresh)<750; }
+int64_t pendingUs[15]={};
 
 // --- PERFORMANCE TEST DATA ---
 float perfCurve[128];       // Array to store load cell readings for the graph (max 128 points)
@@ -260,7 +283,7 @@ enum AppState {
   ST_SUB_CONN, ST_CONN_STATUS,
   ST_SUB_BUZZER, ST_EDIT_BUZ_VOL,
   ST_SUB_LED, ST_EDIT_LED_SCHEME,
-  ST_EDIT_LANGUAGE, ST_CAL
+  ST_EDIT_LANGUAGE, ST_CAL, ST_EDIT_TIMING, ST_EDIT_TOL
 };
 
 AppState currentState = ST_TOP_MENU; // Start application in the Top Menu
@@ -271,33 +294,57 @@ int topIndex = 0;
 int mainMenuIndex = 0;
 int subMenuIndex = 0;
 bool timeSynced = false;
-bool ntpRequested = false; // Flag to check if NTP time was successfully fetched
+ // Flag to check if NTP time was successfully fetched
 
-// Interrupt Service Routine for the rotary encoder (called on every turn)
-void IRAM_ATTR readEncoderISR() { rotaryEncoder.readEncoder_ISR(); }
-
-// --- BUZZER FUNCTIONS ---
-// Emits a tone if the buzzer is enabled in settings.
-// NOTE: on the ESP32 Arduino core, tone(pin, freq, duration) is
-// non-blocking — it returns immediately and stops itself in the background
-// after `durationMs`. That's important: it means calling this from inside
-// updateTrainingLogic() never stalls the countdown.
-void playBeep(int frequency, int durationMs) {
-  if (valBuzzerState == 1) tone(BUZZER_PIN, frequency, durationMs);
+// Dedicated LEDC channel for the active buzzer. Volume is a duty-cycle preset.
+namespace Sound {
+bool ready=false, playing=false;
+uint32_t began, lengthMs, nextChime;
+int chimes=0;
+void begin() {
+  ledc_timer_config_t timer={};
+  timer.speed_mode=LEDC_LOW_SPEED_MODE;
+  timer.duty_resolution=LEDC_TIMER_10_BIT;
+  timer.timer_num=LEDC_TIMER_0;
+  timer.freq_hz=2000;
+  timer.clk_cfg=LEDC_AUTO_CLK;
+  ledc_channel_config_t out={};
+  out.gpio_num=BUZZER_PIN;
+  out.speed_mode=LEDC_LOW_SPEED_MODE;
+  out.channel=LEDC_CHANNEL_0;
+  out.timer_sel=LEDC_TIMER_0;
+  ready=ledc_timer_config(&timer)==ESP_OK && ledc_channel_config(&out)==ESP_OK;
+#if ARDUINO_USB_CDC_ON_BOOT
+  if(!ready) Serial.println("[PWM] init failed");
+#endif
 }
-
-// Plays a sequence of beeps to indicate the end of a workout or test.
-// Unlike playBeep(), this one IS intentionally blocking (delay() between
-// beeps so they're audibly separated) — that's fine here since it only
-// runs once, after a workout/test has already finished, so no active
-// countdown is running while it plays.
-void playFinishBeeps() {
-  if (valBuzzerState == 1) {
-    for (int i = 0; i < FINISH_BEEP_COUNT; i++) {
-      tone(BUZZER_PIN, FINISH_BEEP_FREQ_HZ, FINISH_BEEP_ON_MS);
-      delay(FINISH_BEEP_GAP_MS);
-    }
+void duty(int value) {
+  if(!ready) return;
+  ledc_set_duty(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,value);
+  ledc_update_duty(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0);
+}
+void mute() { duty(0); playing=false; chimes=0; }
+void emit(int hz,int ms,int volume) {
+  if (!ready || !valBuzzerState) return;
+  const int levels[]={205,410,614,819,1023};
+  (void)hz;
+  ledc_set_freq(LEDC_LOW_SPEED_MODE,LEDC_TIMER_0,100);
+  duty(levels[constrain(volume,1,5)-1]);
+  playing=true; began=millis(); lengthMs=ms;
+}
+void tick() {
+  if (!valBuzzerState) { if(playing||chimes) mute(); return; }
+  if (playing && uint32_t(millis()-began)>=lengthMs) { duty(0); playing=false; }
+  if (chimes && int32_t(millis()-nextChime)>=0) {
+    --chimes; emit(FINISH_BEEP_FREQ_HZ,FINISH_BEEP_ON_MS,valBuzzerVol);
+    nextChime=millis()+FINISH_BEEP_GAP_MS;
   }
+}
+}
+void playBeep(int hz,int ms) { Sound::chimes=0; Sound::emit(hz,ms,valBuzzerVol); }
+void playFinishBeeps() {
+  Sound::chimes=valBuzzerState?FINISH_BEEP_COUNT:0;
+  Sound::nextChime=millis();
 }
 
 // --- MEMORY FUNCTIONS ---
@@ -309,61 +356,65 @@ void playFinishBeeps() {
 
 // Writes the small, frequently-changed configuration values to flash.
 // Called whenever the user confirms a change in the settings menu.
-// Plan v1: seven little-endian int16 values in the same order as BLE config.
-struct Plan {
-  int16_t weight, hold, rest, sets, dw, dt, unit;
+// Fixed 14-byte payload shared with Dart. ESP32-C3 uses little endian.
+struct __attribute__((packed)) Plan {
+  int16_t weight, hold, rest;
+  uint8_t sets;
+  int8_t dw, dt;
+  uint8_t flags, tolerance, volume, language, reserved;
 };
-static_assert(sizeof(Plan) == 14, "Unexpected plan layout");
+static_assert(sizeof(Plan)==14,"Plan layout");
+enum Options { LBS=1, FREE_RUN=2, ACCESSIBLE=4, LIGHTS=8, SOUND=16, NETWORK=32 };
 Plan currentPlan() {
-  return {int16_t(valWeight),int16_t(valDuration),int16_t(valPause),
-          int16_t(valSets),int16_t(valIncWeight),int16_t(valIncDuration),int16_t(valUnit)};
+  return {int16_t(valWeight),int16_t(valDuration),int16_t(valPause),uint8_t(valSets),
+    int8_t(valIncWeight),int8_t(valIncDuration),
+    uint8_t(valUnit | valFreeRun*2 | valLEDScheme*4 | valLEDState*8 | valBuzzerState*16),
+    uint8_t(valTolerance),uint8_t(valBuzzerVol),uint8_t(valLanguage),0};
 }
 bool validPlan(const Plan& p) {
-  if (p.unit < 0 || p.unit > 1 || p.weight < 1+p.unit || p.weight > 220 ||
-      p.hold < 1 || p.hold > 300 || p.rest < 1 || p.rest > 300 ||
-      p.sets < 1 || p.sets > 20 || abs(int(p.dw)) > 22 || abs(int(p.dt)) > 10) return false;
-  const int last = p.weight + (p.sets-1)*p.dw;
-  const int limit = p.unit ? 330 : 150;
-  return p.weight <= limit && last <= limit && last >= 1+p.unit &&
-         p.hold + (p.sets-1)*p.dt >= 1;
+  bool lb=p.flags & LBS;
+  int minimum=lb?2:1, maximum=lb?330:150;
+  int last=p.weight+(int(p.sets)-1)*p.dw;
+  return p.weight>=minimum && p.weight<=maximum && last>=minimum && last<=maximum &&
+    p.hold>=1 && p.hold<=300 && p.rest>=1 && p.rest<=300 && p.sets>=1 && p.sets<=20 &&
+    abs(int(p.dw))<=(lb?66:30) && abs(int(p.dt))<=30 && p.hold+(p.sets-1)*p.dt>=1 &&
+    p.flags<32 && p.tolerance>=2 && p.tolerance<=20 && p.volume>=1 && p.volume<=5 &&
+    p.language<2 && p.reserved==0;
 }
 void applyPlan(const Plan& p) {
-  if (valUnit != p.unit) {
-    currentWeight = 0;
-    weightFilterInitialized = false;
-  }
+  if (valUnit!=(p.flags & LBS)) { currentWeight=0; weightFilterInitialized=false; }
   valWeight=p.weight; valDuration=p.hold; valPause=p.rest; valSets=p.sets;
-  valIncWeight=p.dw; valIncDuration=p.dt; valUnit=p.unit;
+  valIncWeight=p.dw; valIncDuration=p.dt; valUnit=p.flags & LBS;
+  valFreeRun=bool(p.flags & FREE_RUN); valLEDScheme=bool(p.flags & ACCESSIBLE);
+  valLEDState=bool(p.flags & LIGHTS); valBuzzerState=bool(p.flags & SOUND);
+   valBuzzerVol=p.volume;
+  valLanguage=p.language; valTolerance=p.tolerance;
 }
-// Change detector for concurrent edits, not authentication.
 uint32_t planTag(const Plan& p) {
   uint32_t tag=5381;
   auto bytes=reinterpret_cast<const uint8_t*>(&p);
   for (size_t i=0;i<sizeof(p);++i) tag=tag*33u+bytes[i];
   return tag;
 }
-
-void saveConfig() {
-  preferences.begin("app_cfg", false); // Open namespace "app_cfg" in Read/Write mode
-  const Plan plan=currentPlan();
-  preferences.putBytes("planV1",&plan,sizeof(plan));
-  preferences.putInt("weight", valWeight);
-  preferences.putInt("duration", valDuration);
-  preferences.putInt("pause", valPause);
-  preferences.putInt("sets", valSets);
-  preferences.putInt("incWeight", valIncWeight);
-  preferences.putInt("incDuration", valIncDuration);
-  preferences.putInt("buzState", valBuzzerState);
-  preferences.putInt("buzVol", valBuzzerVol);
-  preferences.putInt("ledState", valLEDState);
-  preferences.putInt("ledScheme", valLEDScheme);
-  preferences.putInt("wlanState", valWlanState);
-  preferences.putInt("btState", valBTState);
-  preferences.putInt("lang", valLanguage);
-  preferences.putInt("unit", valUnit);
-  preferences.end();
+bool countsTime(bool freeRun, bool fresh, float weight, int goal, int tol) {
+  return freeRun || (fresh && weight >= goal*(100-tol)/100.0f);
+}
+int zoneFor(float weight, int goal, int tol) {
+  if (weight < goal*(100-tol)/100.0f) return 0;
+  return weight > goal*(100+tol)/100.0f ? 2 : 1;
 }
 
+void warnPlan() {
+  planWarning=true; warningSince=millis(); forceDisplayUpdate=true;
+}
+bool saveConfig() {
+  const Plan p=currentPlan();
+  if (!preferences.begin("app_cfg", false)) return false;
+  bool ok=preferences.putBytes("planV2",&p,sizeof(p))==sizeof(p);
+  if(ok && preferences.getInt("btState",0)!=valBTState) ok=preferences.putInt("btState",valBTState)==sizeof(int);
+  preferences.end();
+  return ok;
+}
 // Writes only the leaderboard array to flash. Called after a new high score.
 void saveLeaderboard() {
   preferences.begin("app_cfg", false);
@@ -387,13 +438,29 @@ void loadSettings() {
   valBuzzerVol = preferences.getInt("buzVol", 3);
   valLEDState = preferences.getInt("ledState", 1);
   valLEDScheme = preferences.getInt("ledScheme", 0);
-  valWlanState = preferences.getInt("wlanState", 0);
+
   valBTState = preferences.getInt("btState", 0);
   valLanguage = preferences.getInt("lang", 0);
   valUnit = preferences.getInt("unit", 0);
   Plan stored;
-  if (preferences.getBytesLength("planV1")==sizeof(stored) &&
-      preferences.getBytes("planV1",&stored,sizeof(stored))==sizeof(stored)) applyPlan(stored);
+  if (preferences.getBytesLength("planV2")==sizeof(stored) &&
+      preferences.getBytes("planV2",&stored,sizeof(stored))==sizeof(stored) &&
+      (stored.flags &= ~NETWORK, validPlan(stored))) {
+    applyPlan(stored);
+  } else {
+    int16_t legacy[7];
+    if (preferences.getBytesLength("planV1")==sizeof(legacy) &&
+        preferences.getBytes("planV1",legacy,sizeof(legacy))==sizeof(legacy)) {
+      valWeight=legacy[0]; valDuration=legacy[1]; valPause=legacy[2]; valSets=legacy[3];
+      valIncWeight=legacy[4]; valIncDuration=legacy[5]; valUnit=legacy[6];
+    }
+    valBuzzerVol=constrain(valBuzzerVol,1,5);
+    valLanguage=valLanguage==1; valLEDScheme=valLEDScheme==1;
+    if (!validPlan(currentPlan())) {
+      valWeight=3; valDuration=valPause=valSets=5; valIncWeight=valIncDuration=valUnit=0;
+      warnPlan();
+    }
+  }
   loadcellOffset = preferences.getLong("lcOffset", 0); // Load calibration offset
   // [FIX] Dedicated flag instead of inferring "never calibrated" from
   // offset == 0 (a device whose real offset happens to be exactly 0 would
@@ -410,87 +477,26 @@ void loadSettings() {
 }
 
 // --- NETWORK FUNCTIONS ---
-// [FIX WIFI] Explicit radio lifecycle and non-blocking retry state machine.
-enum WifiPhase { WIFI_DISABLED, WIFI_CONNECTING, WIFI_RETRY_WAIT, WIFI_ONLINE };
-WifiPhase wifiPhase = WIFI_DISABLED;
-unsigned long wifiPhaseSince = 0;
-const unsigned long WIFI_CONNECT_TIMEOUT = 15000;
-const unsigned long WIFI_RETRY_DELAY = 5000;
-
-void startWiFiAttempt() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false); // Retry is managed here, not by two competing mechanisms.
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  wifiPhase = WIFI_CONNECTING;
-  wifiPhaseSince = millis();
-  ntpRequested = false;
-  forceDisplayUpdate = true;
-  Serial.println("[WiFi] Connecting...");
-}
-
-void manageWiFi() {
-  if (valWlanState) {
-    if (wifiPhase == WIFI_DISABLED) startWiFiAttempt();
-  } else {
-    WiFi.setAutoReconnect(false);
-    WiFi.disconnect(true, false); // Do not erase stored AP configuration.
-    WiFi.mode(WIFI_OFF);
-    wifiPhase = WIFI_DISABLED;
-    ntpRequested = false;
-    forceDisplayUpdate = true;
-    Serial.println("[WiFi] OFF");
-  }
-}
-
-void updateWiFi() {
-  if (!valWlanState) return;
-  unsigned long now = millis();
-  if (WiFi.status() == WL_CONNECTED) {
-    if (wifiPhase != WIFI_ONLINE) {
-      wifiPhase = WIFI_ONLINE;
-      ntpRequested = false;
-      forceDisplayUpdate = true;
-      Serial.print("[WiFi] Connected, IP: ");
-      Serial.println(WiFi.localIP());
-    }
-    if (!ntpRequested) {
-      configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
-      ntpRequested = true;
-      Serial.println("[WiFi] NTP requested");
-    }
-    return;
-  }
-  if (wifiPhase == WIFI_ONLINE ||
-      (wifiPhase == WIFI_CONNECTING && now - wifiPhaseSince >= WIFI_CONNECT_TIMEOUT)) {
-    Serial.printf("[WiFi] Disconnected/timeout, status=%d; retry in 5s\n", (int)WiFi.status());
-    WiFi.disconnect(false, false);
-    wifiPhase = WIFI_RETRY_WAIT;
-    wifiPhaseSince = millis();
-    ntpRequested = false;
-    forceDisplayUpdate = true;
-  } else if (wifiPhase == WIFI_DISABLED ||
-             (wifiPhase == WIFI_RETRY_WAIT && now - wifiPhaseSince >= WIFI_RETRY_DELAY)) {
-    startWiFiAttempt();
-  }
-}
-
 // BLE v1: read/notify telemetry, 20-byte little-endian packet.
-BLEServer* bleServer = nullptr;
-BLECharacteristic* bleLive = nullptr;
-BLECharacteristic* bleConfig = nullptr;
+NimBLEServer* bleServer = nullptr;
+NimBLECharacteristic* bleLive = nullptr;
+NimBLECharacteristic* bleConfig = nullptr;
+NimBLECharacteristic* settingsV2=nullptr;
+NimBLECharacteristic* scores=nullptr;
+bool scoresDirty=true;
 bool bleRunning = false;
 unsigned long lastBleUpdate = 0;
 namespace Sync {
 struct Request { uint8_t bytes[20]; };
 QueueHandle_t inbox = nullptr;
-BLECharacteristic* reply = nullptr;
+NimBLECharacteristic* reply = nullptr;
 Plan proposed;
 uint32_t since, base;
 uint8_t token;
 bool showing=false, accept=false;
 enum Result : uint8_t { WAITING=1, SAVED, REJECTED, BUSY, INVALID, STALE, STORAGE, EXPIRED };
-class Receiver : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* c) override {
+class Receiver : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c) override {
     auto packet=c->getValue();
     if (packet.length()!=20 || !inbox) return;
     Request r;
@@ -498,18 +504,18 @@ class Receiver : public BLECharacteristicCallbacks {
     xQueueSend(inbox,&r,0);
   }
 };
-void setupService(BLEService* service) {
+void setupService(NimBLEService* service) {
   inbox=xQueueCreate(1,sizeof(Request));
   if (!inbox) return;
-  reply=service->createCharacteristic("7e570005-5a10-4a80-9000-000000000001",BLECharacteristic::PROPERTY_READ);
-  auto cmd=service->createCharacteristic("7e570004-5a10-4a80-9000-000000000001",BLECharacteristic::PROPERTY_WRITE);
+  reply=service->createCharacteristic("7e570005-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
+  auto cmd=service->createCharacteristic("7e570004-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::WRITE);
   static Receiver receiver;
   cmd->setCallbacks(&receiver);
-  uint8_t empty[3]={1,0,0};
+  uint8_t empty[3]={2,0,0};
   reply->setValue(empty,3);
 }
 void respond(Result result) {
-  uint8_t ack[3]={1,token,uint8_t(result)};
+  uint8_t ack[3]={2,token,uint8_t(result)};
   reply->setValue(ack,3);
 }
 } // namespace Sync
@@ -517,22 +523,25 @@ void respond(Result result) {
 void manageBLE() {
   if (valBTState && !bleRunning) {
     if (!bleServer) {
-      BLEDevice::init("GripTrainer");
-      bleServer = BLEDevice::createServer();
+      NimBLEDevice::init("GripTrainer");
+      bleServer = NimBLEDevice::createServer();
       auto* service = bleServer->createService("7e570001-5a10-4a80-9000-000000000001");
-      bleLive = service->createCharacteristic("7e570002-5a10-4a80-9000-000000000001", BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-      bleLive->addDescriptor(new BLE2902());
-      bleConfig = service->createCharacteristic("7e570003-5a10-4a80-9000-000000000001", BLECharacteristic::PROPERTY_READ);
+      bleLive = service->createCharacteristic("7e570002-5a10-4a80-9000-000000000001", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+
+      bleConfig = service->createCharacteristic("7e570003-5a10-4a80-9000-000000000001", NIMBLE_PROPERTY::READ);
+      settingsV2=service->createCharacteristic("7e570006-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
+      scores=service->createCharacteristic("7e570007-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
       Sync::setupService(service);
       service->start();
-      BLEDevice::getAdvertising()->addServiceUUID(service->getUUID());
+      NimBLEDevice::getAdvertising()->addServiceUUID(service->getUUID());
+      NimBLEDevice::getAdvertising()->setScanResponse(true);
     }
-    BLEDevice::startAdvertising();
+    NimBLEDevice::startAdvertising();
     bleRunning = true;
   } else if (!valBTState && bleRunning) {
-    BLEDevice::getAdvertising()->stop();
+    NimBLEDevice::getAdvertising()->stop();
     // Disconnect existing client; controller remains initialized for re-enable.
-    if (bleServer->getConnectedCount()) bleServer->disconnect(bleServer->getConnId());
+    if (bleServer->getConnectedCount()) bleServer->disconnect(bleServer->getPeerDevices().front());
     bleRunning = false;
   }
 }
@@ -540,7 +549,7 @@ void updateBLE() {
   static bool wasConnected = false;
   if (!bleRunning) { wasConnected = false; return; }
   bool connected = bleServer->getConnectedCount() > 0;
-  if (wasConnected && !connected) BLEDevice::startAdvertising();
+  if (wasConnected && !connected) NimBLEDevice::startAdvertising();
   wasConnected = connected;
   if (millis() - lastBleUpdate < 100) return;
   lastBleUpdate = millis();
@@ -551,11 +560,25 @@ void updateBLE() {
   float kg = valUnit ? currentWeight / 2.20462f : currentWeight;
   uint32_t ms = millis(), remaining = timeRemainingMs > 0 ? timeRemainingMs : 0;
   memcpy(packet+4, &kg, 4); memcpy(packet+8, &ms, 4); memcpy(packet+12, &remaining, 4);
-  packet[16] = valSets; packet[17] = perfPhase; packet[18] = weightFilterInitialized; packet[19] = valUnit;
+  packet[16] = valSets; packet[17] = perfPhase; packet[18] = sensorFresh(); packet[19] = valUnit;
   bleLive->setValue(packet, sizeof(packet));
   if (connected) bleLive->notify();
   int16_t cfg[] = { (int16_t)valWeight, (int16_t)valDuration, (int16_t)valPause, (int16_t)valSets, (int16_t)valIncWeight, (int16_t)valIncDuration, (int16_t)valUnit, (int16_t)valBuzzerState, (int16_t)valLEDState, (int16_t)valLanguage };
   bleConfig->setValue((uint8_t*)cfg, sizeof(cfg));
+  Plan p=currentPlan();
+  uint8_t bytes[20]={2,0};
+  uint32_t tag=planTag(p);
+  memcpy(bytes+2,&tag,4); memcpy(bytes+6,&p,14);
+  settingsV2->setValue(bytes,20);
+  if(scoresDirty) {
+    uint8_t list[121]={1};
+    for(int i=0;i<15;i++) {
+      uint32_t stamp=leaderboard[i].timestamp>=1704067200 ? uint32_t(leaderboard[i].timestamp) : 0;
+      memcpy(list+1+8*i,&leaderboard[i].maxWeight,4);
+      memcpy(list+5+8*i,&stamp,4);
+    }
+    scores->setValue(list,sizeof(list)); scoresDirty=false;
+  }
 }
 
 // --- UI NAVIGATION HELPERS ---
@@ -569,11 +592,11 @@ long lastEncoderRaw = 0;
 void transitionToEdit(AppState newState, int currentValue, int minVal, int maxVal) {
   currentState = newState;
   editingValue = true;
-  wrapSelection = (newState == ST_EDIT_LANGUAGE || newState == ST_EDIT_LED_SCHEME);
+  wrapSelection = (newState == ST_EDIT_TIMING || newState == ST_EDIT_LANGUAGE || newState == ST_EDIT_LED_SCHEME);
   selectionMin = minVal;
   selectionMax = maxVal;
   currentIndex = constrain(currentValue, minVal, maxVal);
-  lastEncoderRaw = rotaryEncoder.readEncoder();
+  lastEncoderRaw = Dial::readEncoder();
   forceDisplayUpdate = true;
 }
 
@@ -583,9 +606,13 @@ void transitionToMenu(AppState newState, int savedIndex, int numItems) {
   wrapSelection = true;
   selectionMin = 0;
   selectionMax = numItems - 1;
-  if (newState == ST_PERF_LEADERBOARD) selectionMax = MAX_LEADERBOARD - 4;
+  if (newState == ST_PERF_LEADERBOARD) {
+    int used=0;
+    while(used<MAX_LEADERBOARD && leaderboard[used].maxWeight>0) ++used;
+    selectionMax=used>4?used-4:0;
+  }
   currentIndex = constrain(savedIndex, selectionMin, selectionMax);
-  lastEncoderRaw = rotaryEncoder.readEncoder();
+  lastEncoderRaw = Dial::readEncoder();
   topIndex = 0;
   forceDisplayUpdate = true;
 }
@@ -604,27 +631,31 @@ int getTargetDurationForSet(int setNum) {
   return (d < 1) ? 1 : d; // Protect against dropping below 1 second
 }
 
-// [FIX] Single source of truth for "is the user currently holding the
-// target weight?". Used by BOTH the countdown logic (updateTrainingLogic)
-// and the on-screen "HOLD WEIGHT!" message (drawTrainingScreen) so they
-// can never disagree with each other — previously the timer logic and the
-// displayed message used different thresholds, which on its own could
-// make the screen look wrong even when the timer was correct.
-// A small tolerance (WEIGHT_HOLD_TOLERANCE) absorbs residual sensor noise.
-bool isHoldingTarget(float weight, int targetW) {
-  return weight >= (targetW * WEIGHT_HOLD_TOLERANCE);
+bool isHoldingTarget(float weight,int target) {
+  return countsTime(valFreeRun,sensorFresh(),weight,target,valTolerance);
 }
-
+void resolveTimes() {
+  bool changed=false;
+  const time_t stamp=time(nullptr);
+  if(stamp<1704067200) return;
+  for(int i=0;i<MAX_LEADERBOARD;i++) if(pendingUs[i]) {
+    leaderboard[i].timestamp=stamp-(esp_timer_get_time()-pendingUs[i])/1000000;
+    pendingUs[i]=0; changed=true;
+  }
+  if(changed) { saveLeaderboard(); scoresDirty=true; forceDisplayUpdate=true; }
+}
 // Inserts a new high score into the leaderboard array, sorting it descending
 void addLeaderboardEntry(float newMax) {
   if (newMax <= 0) return;
+  if(valUnit) newMax/=2.20462f; // v0.5 stores kg
   for (int i = 0; i < MAX_LEADERBOARD; i++) {
     if (newMax > leaderboard[i].maxWeight) {
       // Shift lower entries down
-      for (int j = MAX_LEADERBOARD - 1; j > i; j--) leaderboard[j] = leaderboard[j-1];
+      for (int j = MAX_LEADERBOARD - 1; j > i; j--) { leaderboard[j]=leaderboard[j-1]; pendingUs[j]=pendingUs[j-1]; }
       leaderboard[i].maxWeight = newMax;
       time_t now; time(&now);
-      // Fallback: If NTP hasn't synced (time is small), use device uptime in seconds
+      pendingUs[i]=now>=1704067200 ? 0 : esp_timer_get_time();
+      scoresDirty=true;
       leaderboard[i].timestamp = (now >= 1704067200) ? now : 0;
       saveLeaderboard(); // [FIX] was saveSettings() — no need to rewrite config too
       break;
@@ -655,7 +686,9 @@ namespace Cal { void restore(); void enter(); }
 
 // --- ARDUINO SETUP ---
 void setup() {
+#if ARDUINO_USB_CDC_ON_BOOT
   Serial.begin(115200);
+#endif
   
   u8g2.setI2CAddress(0x3D * 2);
   u8g2.begin();
@@ -663,24 +696,14 @@ void setup() {
   u8g2.enableUTF8Print();   // Enables special characters (Umlaute)
   u8g2.setFont(u8g2_font_6x12_te);
 
-  // Initialize encoder
-  rotaryEncoder.begin();
-  rotaryEncoder.setup(readEncoderISR);
-  rotaryEncoder.disableAcceleration();
-  rotaryEncoder.setBoundaries(-1000000, 1000000, false);
-  rotaryEncoder.setEncoderValue(0);
-  pinMode(4, INPUT_PULLUP);
-  pinMode(5, INPUT_PULLUP);
-  pinMode(6, INPUT_PULLUP); 
-
-  pinMode(BUZZER_PIN, OUTPUT);
-
+  Dial::begin();
+  Sound::begin();
   // Initialize NeoPixels and ensure they are turned off
   pixels.begin(); pixels.clear(); pixels.show();
 
   // Load preferences and start WiFi if enabled
   loadSettings();
-  manageWiFi();
+
   manageBLE();
   setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
   tzset();
@@ -712,27 +735,38 @@ void handleButtonClick() {
   else if (currentState == ST_MAIN_MENU) {
     // Save current index so we can return exactly here later
     mainMenuIndex = currentIndex;
+    Plan previous=currentPlan();
+    int oldBT=valBTState;
+    auto storeChange=[&]() {
+      if(saveConfig()) return true;
+      applyPlan(previous); valBTState=oldBT; warnPlan(); return false;
+    };
     switch (currentIndex) {
-      case 0: transitionToEdit(ST_EDIT_WEIGHT, valWeight, (valUnit == 0 ? 1 : 2), 220); break;
+      case 0: transitionToEdit(ST_EDIT_WEIGHT, valWeight, (valUnit == 0 ? 1 : 2), valUnit ? 330 : 150); break;
       case 1: transitionToEdit(ST_EDIT_DURATION, valDuration, 1, 300); break;
       case 2: transitionToEdit(ST_EDIT_PAUSE, valPause, 1, 300); break;
       case 3: transitionToEdit(ST_EDIT_SETS, valSets, 1, 20); break;
-      case 4: transitionToEdit(ST_EDIT_INC_WEIGHT, valIncWeight, -22, 22); break;
-      case 5: transitionToEdit(ST_EDIT_INC_DUR, valIncDuration, -10, 10); break;
-      case 6: valBuzzerState = !valBuzzerState; if (!valBuzzerState) noTone(BUZZER_PIN); saveConfig(); break;
+      case 4: transitionToEdit(ST_EDIT_INC_WEIGHT, valIncWeight, valUnit ? -66 : -30, valUnit ? 66 : 30); break;
+      case 5: transitionToEdit(ST_EDIT_INC_DUR, valIncDuration, -30, 30); break;
+      case 6: valBuzzerState = !valBuzzerState; if(storeChange()) { if (!valBuzzerState) Sound::mute(); else playBeep(2000,220); } break;
       case 7: transitionToEdit(ST_EDIT_BUZ_VOL, valBuzzerVol, 1, 5); break;
-      case 8: valLEDState = !valLEDState; saveConfig(); break;
+      case 8: valLEDState = !valLEDState; storeChange(); break;
       case 9: transitionToEdit(ST_EDIT_LED_SCHEME, valLEDScheme, 0, 1); break;
-      case 10: valWlanState = !valWlanState; manageWiFi(); saveConfig(); break;
-      case 11: valBTState = !valBTState; manageBLE(); saveConfig(); break;
+      case 10: currentState=ST_CONN_STATUS; break;
+      case 11: valBTState = !valBTState; if(storeChange()) manageBLE(); break;
       case 12: transitionToEdit(ST_EDIT_LANGUAGE, valLanguage, 0, 1); break;
       case 13: {
-        float factor = valUnit ? 1.0f/2.20462f : 2.20462f;
-        valWeight = max(1, (int)lroundf(valWeight * factor));
-        valIncWeight = (int)lroundf(valIncWeight * factor);
-        valUnit = 1 - valUnit; weightFilterInitialized = false; saveConfig(); break;
+        Plan p=currentPlan();
+        float factor=valUnit?1.0f/2.20462f:2.20462f;
+        p.weight=lroundf(valWeight*factor); p.dw=lroundf(valIncWeight*factor); p.flags^=LBS;
+        if(!validPlan(p)) warnPlan();
+        else { applyPlan(p); storeChange(); }
+        break;
       }
-      case 14: transitionToMenu(ST_TOP_MENU, 4, NUM_TOP_ITEMS); break;
+      case 14: transitionToEdit(ST_EDIT_TIMING,valFreeRun,0,1); break;
+      case 15: transitionToEdit(ST_EDIT_TOL,valTolerance,2,20); break;
+      case 16: transitionToMenu(ST_TOP_MENU,4,NUM_TOP_ITEMS); break;
+
     }
   }
   // Allow exiting live scale or training by clicking the button
@@ -760,36 +794,9 @@ void handleButtonClick() {
   else if (currentState == ST_PERF_RESULTS || currentState == ST_PERF_LEADERBOARD) {
     transitionToMenu(ST_SUB_PERF, subMenuIndex, NUM_SUB_PERF_ITEMS);
   }
-  else if (currentState == ST_SUB_CONN) {
-    subMenuIndex = currentIndex;
-    if (currentIndex == 0) currentState = ST_CONN_STATUS;
-    else if (currentIndex == 1) { valWlanState = !valWlanState; manageWiFi(); saveConfig(); }
-    else if (currentIndex == 2) { valBTState = !valBTState; saveConfig(); }
-    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
-  }
-  else if (currentState == ST_CONN_STATUS) {
-    transitionToMenu(ST_SUB_CONN, subMenuIndex, NUM_SUB_CONN_ITEMS);
-  }
-  else if (currentState == ST_SUB_INCREASE) {
-    subMenuIndex = currentIndex;
-    if (currentIndex == 0) transitionToEdit(ST_EDIT_INC_WEIGHT, valIncWeight, -22, 22);
-    else if (currentIndex == 1) transitionToEdit(ST_EDIT_INC_DUR, valIncDuration, -10, 10);
-    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
-  }
-  else if (currentState == ST_SUB_BUZZER) {
-    subMenuIndex = currentIndex;
-    if (currentIndex == 0) { valBuzzerState = !valBuzzerState; if (!valBuzzerState) noTone(BUZZER_PIN); saveConfig(); }
-    else if (currentIndex == 1) transitionToEdit(ST_EDIT_BUZ_VOL, valBuzzerVol, 1, 5);
-    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
-  }
-  else if (currentState == ST_SUB_LED) {
-    subMenuIndex = currentIndex;
-    if (currentIndex == 0) { valLEDState = !valLEDState; saveConfig(); }
-    else if (currentIndex == 1) transitionToEdit(ST_EDIT_LED_SCHEME, valLEDScheme, 0, 1);
-    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
-  }
+
   else {
-    // --- VALUE EDITING SAVER ---
+    Plan before=currentPlan();
     // User confirmed a new value. Assign the selected index to the correct variable.
     if (currentState == ST_EDIT_WEIGHT) valWeight = currentIndex;
     if (currentState == ST_EDIT_DURATION) valDuration = currentIndex;
@@ -802,7 +809,10 @@ void handleButtonClick() {
     if (currentState == ST_EDIT_BUZ_VOL) valBuzzerVol = currentIndex;
     if (currentState == ST_EDIT_LED_SCHEME) valLEDScheme = currentIndex;
 
-    saveConfig(); // [FIX] was saveSettings() — only the config changed, not the leaderboard
+    if (currentState==ST_EDIT_TIMING) valFreeRun=currentIndex;
+    if (currentState==ST_EDIT_TOL) valTolerance=currentIndex;
+    if (!validPlan(currentPlan()) || !saveConfig()) { applyPlan(before); warnPlan(); }
+    else if (currentState==ST_EDIT_BUZ_VOL) playBeep(2000,200);
 
     int scroll = topIndex;
     transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
@@ -819,6 +829,8 @@ void updateLoadCell() {
       // LOADCELL_SMOOTHING_ALPHA comment near the top of the file for why
       // we don't just bump this up to get_units(2) or more).
       float rawKg = scale.get_units(1);
+      if(!std::isfinite(rawKg)) { weightFilterInitialized=false; return; }
+      lastFresh=millis();
       if (rawKg < 0) rawKg = 0.0;       // Ignore negative drift
       float rawInCurrentUnit = (valUnit == 1) ? (rawKg * 2.20462f) : rawKg;
 
@@ -863,7 +875,7 @@ void updateTrainingLogic() {
     if (isHoldingTarget(currentWeight, targetW)) {
       
       long oldSec = (timeRemainingMs + 999) / 1000;
-      timeRemainingMs -= delta;
+      timeRemainingMs -= long(delta);
       long newSec = (timeRemainingMs + 999) / 1000;
 
       // [FIX] Sync the display immediately when a visual second transitions.
@@ -885,12 +897,12 @@ void updateTrainingLogic() {
         forceDisplayUpdate = true; // [FIX] Sync display instantly on phase switch
       }
     }
-    // If currentWeight drops below targetW, timeRemainingMs simply stops decreasing.
+    // In target mode, falling below the lower bound pauses this set.
     // It doesn't reset! This is crucial for fairness during micro-stutters.
   }
   else if (currentTrainingPhase == TR_PAUSE) {
     long oldSec = (timeRemainingMs + 999) / 1000;
-    timeRemainingMs -= delta; // Pause always counts down automatically
+    timeRemainingMs -= long(delta); // Pause always counts down automatically
     long newSec = (timeRemainingMs + 999) / 1000;
 
     // Detect second transitions to play the 3-2-1 warning beeps.
@@ -931,8 +943,8 @@ void updatePerformanceTestLogic() {
     // Phase 2: Record weight array at 10Hz (every 100ms)
     if (millis() - lastPerfSample >= 100 && perfCurveCount < 128) {
       lastPerfSample = millis();
-      perfCurve[perfCurveCount] = currentWeight;
-      if (currentWeight > perfMaxWeight) perfMaxWeight = currentWeight; // Track peak
+      perfCurve[perfCurveCount] = sensorFresh()?currentWeight:0;
+      if (sensorFresh() && currentWeight > perfMaxWeight) perfMaxWeight = currentWeight; // Track peak
       perfCurveCount++;
 
       // Stop automatically when memory array (128 elements = ~12.8 sec) is full
@@ -959,30 +971,14 @@ void updateLEDs() {
   if (currentState == ST_TRAINING && currentTrainingPhase == TR_WORK) {
     float targetW = (float)getTargetWeightForSet(currentSet);
     if (targetW <= 0) targetW = 1.0f; // Prevent division by zero
-    float ratio = currentWeight / targetW;
-    uint8_t r = 0, g = 0, b = 0;
-    int ledsToLight = 0;
-    bool shouldBlink = false;
-
-    // Calculate progression
-    if (ratio < 1.0f) {
-      ledsToLight = (int)(ratio * 4.0f); // Map ratio to 0-3 LEDs
-      if (ledsToLight > 3) ledsToLight = 3;
-      if (valLEDScheme == 0) { r = 255; g = 0; b = 0; }           // Standard: Red
-      else { r = 230; g = 159; b = 0; }                           // Colorblind: Brown/Orange
-    }
-    else if (ratio <= 1.10f) {
-      ledsToLight = 4; // Target hit (up to +10%)
-      if (valLEDScheme == 0) { r = 0; g = 255; b = 0; }           // Standard: Green
-      else { r = 0; g = 158; b = 115; }                           // Colorblind: Green
-    }
-    else {
-      ledsToLight = 4; // Target exceeded by >10%
-      shouldBlink = true;
-      if (valLEDScheme == 0) { r = 0; g = 0; b = 255; }           // Standard: Blue
-      else { r = 204; g = 121; b = 167; }                         // Colorblind: Purple
-    }
-
+    int zone=zoneFor(currentWeight,int(targetW),valTolerance);
+    const uint8_t palette[2][3][3]={
+      {{255,0,0},{0,255,0},{0,0,255}},
+      {{86,180,233},{240,240,240},{230,159,0}}};
+    const uint8_t* rgb=palette[valLEDScheme?1:0][zone];
+    uint8_t r=rgb[0]/4,g=rgb[1]/4,b=rgb[2]/4;
+    int ledsToLight=!sensorFresh()?0:zone==0?1+int(3*currentWeight/targetW):4;
+    bool shouldBlink=zone==2;
     // Apply colors to cache array
     for(int i=0; i<4; i++) {
       uint32_t targetColor = pixels.Color(0,0,0);
@@ -1055,7 +1051,9 @@ void drawTrainingScreen() {
     centered(valLanguage == 0 ? "Gut gemacht!" : "Great job!", 103);
   } else {
     centered(currentTrainingPhase == TR_PAUSE ? (valLanguage == 0 ? "Pause" : "Rest") :
-      (isHoldingTarget(currentWeight, targetW) ? (valLanguage == 0 ? "Halten" : "Hold") : (valLanguage == 0 ? "GEWICHT HALTEN!" : "HOLD WEIGHT!")), 79);
+      (!sensorFresh() ? "HX711 ?" : zoneFor(currentWeight,targetW,valTolerance)==0 ?
+       (valLanguage?"Pull more":"Mehr Kraft") : zoneFor(currentWeight,targetW,valTolerance)==2 ?
+       (valLanguage?"Reduce force":"Weniger Kraft") : (valLanguage?"Hold":"Halten")),79);
     u8g2.setFont(u8g2_font_9x15_te); centered(quantity(secs, "s"), 101);
   }
   footer(valLanguage == 0 ? "Klick = Beenden" : "Click = Exit");
@@ -1068,17 +1066,19 @@ String menuValue(int i) {
     case 0: return quantity(valWeight, weightUnit());
     case 1: return quantity(valDuration,"s");
     case 2: return quantity(valPause,"s");
-    case 3: return String(valSets);
+    case 3: return quantity(valSets,valLanguage?"reps":"Wdh.");
     case 4: return quantity(valIncWeight,weightUnit());
     case 5: return quantity(valIncDuration,"s");
     case 6: return onOff(valBuzzerState);
     case 7: return String(valBuzzerVol)+"/5";
     case 8: return onOff(valLEDState);
     case 9: return valLEDScheme ? "CB" : "Std.";
-    case 10: return !valWlanState ? "off" : WiFi.status()!=WL_CONNECTED ? (wifiPhase == WIFI_RETRY_WAIT ? "retry" : "...") : timeSynced ? "NTP" : "on";
+    case 10: return timeSynced ? "OK" : "BLE?";
     case 11: return !valBTState ? "off" : bleServer && bleServer->getConnectedCount() ? "OK" : "on";
     case 12: return LANG_OPT[valLanguage];
     case 13: return weightUnit();
+    case 14: return valFreeRun?(valLanguage?"Free":"Frei"):(valLanguage?"Target":"Ziel");
+    case 15: return String(valTolerance)+" %";
     default: return "";
   }
 }
@@ -1095,6 +1095,8 @@ void drawListMenu(const char** menuItems, int numItems) {
     case ST_SUB_PERF: title = valLanguage == 0 ? "Leistungstest" : "Performance test"; break;
     default: break;
   }
+  if(planWarning && uint32_t(millis()-warningSince)>2000) planWarning=false;
+  if(planWarning) title=valLanguage?"Check plan/storage":"Plan/Speicher pruef.";
   heading(editingValue ? (valLanguage == 0 ? "Einstellungen" : "Settings") : title);
   int selected = editingValue ? mainMenuIndex : currentIndex;
   if (selected < topIndex) topIndex = selected;
@@ -1116,6 +1118,8 @@ String editValue() {
     case ST_EDIT_WEIGHT: case ST_EDIT_INC_WEIGHT: return quantity(currentIndex, weightUnit());
     case ST_EDIT_DURATION: case ST_EDIT_PAUSE: case ST_EDIT_INC_DUR: return quantity(currentIndex,"s");
     case ST_EDIT_SETS: return quantity(currentIndex,valLanguage == 0 ? "Wdh." : "reps");
+    case ST_EDIT_TIMING: return currentIndex?(valLanguage?"Free":"Frei"):(valLanguage?"Target":"Ziel");
+    case ST_EDIT_TOL: return String(currentIndex)+" %";
     case ST_EDIT_LANGUAGE: return LANG_OPT[currentIndex];
     case ST_EDIT_LED_SCHEME: return currentIndex ? "CB" : "Std.";
     case ST_EDIT_BUZ_VOL: return String(currentIndex) + "/5";
@@ -1147,10 +1151,10 @@ const unsigned long DISPLAY_INTERVAL = 100; // 10 FPS screen refresh to save CPU
 
 // Calibration is local to the device. Append its state to preserve BLE v1 IDs.
 namespace Cal {
-enum Step { MENU, UNLOAD, ZERO, MASS, APPLY, LOADED, REMOVE, CHECK, REVIEW, DONE, FAILED, RAW_TEST, REPORT };
+enum Step { MENU, UNLOAD, ZERO, MASS, APPLY, LOADED, REMOVE, CHECK, REVIEW, DONE, FAILED };
 Step step = MENU;
 bool tareOnly = false, cancel = false;
-int choice = 0, tenths = 100;
+int choice = 0, tenths = 124;
 constexpr int samples = 24;
 struct Record {
   int32_t offset;
@@ -1162,11 +1166,11 @@ uint32_t started;
 int count;
 int64_t sum;
 long smallest, largest, noise, span;
-long rawValues[samples];
+
 bool showRange = false;
 constexpr uint32_t settleMs = 1500;
 constexpr long maxSpread = 10000; // raw counts, empirical guard
-const char* sampleName = "";
+
 float residual;
 
 const char* tr(const char* de, const char* en) { return valLanguage ? en : de; }
@@ -1193,7 +1197,7 @@ void restore() {
       return;
     }
   }
-  if (isCalibrated) use({(int32_t)loadcellOffset, active.factor});
+  isCalibrated=false; // Legacy zero alone is insufficient for force measurements.
 }
 
 void go(Step next) {
@@ -1205,7 +1209,7 @@ void enter() {
   currentState = ST_CAL;
   choice = 0;
   showRange = false;
-  lastEncoderRaw = rotaryEncoder.readEncoder();
+  lastEncoderRaw = Dial::readEncoder();
   weightFilterInitialized = false;
   currentWeight = 0;
   go(MENU);
@@ -1231,12 +1235,11 @@ void save() {
   }
   fail(tr("Speicherfehler", "Storage error"));
 }
-bool measuring() { return step == ZERO || step == LOADED || step == CHECK || step == RAW_TEST; }
+bool measuring() { return step == ZERO || step == LOADED || step == CHECK; }
 void beginSample(Step next) {
   started = millis();
   showRange = false;
-  sampleName = next == ZERO ? "Zero" : next == LOADED ? "Load" :
-               next == CHECK ? "Check" : "Raw";
+
   count = -1; // discard the first conversion after the settling period
   sum = 0;
   smallest = 8388607;
@@ -1254,28 +1257,20 @@ void measure() {
   // Keep draining the ADC while vibrations from the click settle.
   if (uint32_t(millis() - started) < settleMs) return;
   if (count < 0) { ++count; return; }
-  if (step != RAW_TEST && (raw <= -8388608 || raw >= 8388607)) {
-    Serial.printf("[HX711] %s saturated %ld\n", sampleName, raw);
+  if ((raw <= -8388608 || raw >= 8388607)) {
     fail(tr("HX711 am Anschlag", "HX711 saturated"));
     return;
   }
   if (raw < smallest) smallest = raw;
   if (raw > largest) largest = raw;
-  rawValues[count] = raw;
+
   sum += raw;
   forceDisplayUpdate = true;
   if (++count < samples) return;
   long mean = lround(double(sum) / samples);
   long range = largest - smallest;
   showRange = true;
-  Serial.printf("[HX711] %s N=%d min=%ld max=%ld mean=%ld range=%ld\n",
-                sampleName, samples, smallest, largest, mean, range);
-  for (int i = 0; i < samples; i += 6) {
-    Serial.printf("[raw] %ld %ld %ld %ld %ld %ld\n", rawValues[i],
-                  rawValues[i+1], rawValues[i+2], rawValues[i+3],
-                  rawValues[i+4], rawValues[i+5]);
-  }
-  if (step == RAW_TEST) { go(REPORT); return; }
+
   if (range == 0 && (mean == 0 || mean == -1)) {
     fail(tr("HX711 pruefen", "Check HX711"));
     return;
@@ -1311,17 +1306,17 @@ void measure() {
 
 void input(long delta, bool click) {
   if (delta) {
-    if (step == MENU) choice = (choice + delta % 4 + 4) % 4;
+    if (step == MENU) choice = (choice + delta % 3 + 3) % 3;
     else if (step == MASS) tenths = constrain(tenths - delta, 1L, 1500L);
     else if (!measuring() && step != FAILED && step != DONE) cancel = !cancel;
     forceDisplayUpdate = true;
   }
   if (!click) return;
-  if (measuring() || cancel || step == REPORT || step == DONE || step == FAILED) { leave(); return; }
+  if (measuring() || cancel || step == DONE || step == FAILED) { leave(); return; }
   switch (step) {
     case MENU:
-      if (choice == 3) { leave(); return; }
-      if (choice == 2) { tareOnly = false; beginSample(RAW_TEST); return; }
+      if (choice == 2) { leave(); return; }
+      if (choice==1 && !isCalibrated) { fail(tr("Erst kalibrieren","Calibrate first")); return; }
       tareOnly = choice == 1;
       go(UNLOAD);
       break;
@@ -1342,15 +1337,15 @@ void draw() {
   heading(step != MENU && tareOnly ? tr("TARA", "TARE") : tr("KALIBRIERUNG", "CALIBRATION"));
   const char* abortLabel = tr("Klick: Abbruch", "Click: Cancel");
   if (step == MENU) {
-    const char* items[] = {tr("Kalibrieren", "Calibrate"), tr("Nur Tara", "Tare only"), tr("Rohwerttest", "Raw test"), tr("Zurueck", "Back")};
-    for (int i=0; i<4; ++i) {
+    const char* items[] = {tr("Kalibrieren", "Calibrate"), tr("Nur Tara", "Tare only"), tr("Zurueck", "Back")};
+    for (int i=0; i<3; ++i) {
       if (i == choice) { u8g2.drawBox(0, 21+i*22, 128, 20); u8g2.setDrawColor(0); }
       centered(items[i], 35+i*22);
       u8g2.setDrawColor(1);
     }
     footer(tr("Klick: Auswahl", "Click: Select"));
   } else if (measuring()) {
-    centered(step == RAW_TEST ? tr("Rohwerttest", "Raw test") : step == ZERO ? tr("Nullpunkt", "Zero") : step == LOADED ?
+    centered(step == ZERO ? tr("Nullpunkt", "Zero") : step == LOADED ?
              tr("Unter Last", "Loaded") : tr("Nullkontrolle", "Check zero"), 39);
     centered(tr("Ruhig halten", "Hold still"), 61);
     u8g2.drawFrame(9, 78, 110, 12);
@@ -1363,22 +1358,15 @@ void draw() {
     u8g2.setFont(u8g2_font_6x12_te);
     centered(tr("Schritt 0,1 kg", "Step 0.1 kg"), 93);
     footer(tr("Klick: Weiter", "Click: Next"));
-  } else if (step == REPORT || (step == FAILED && showRange)) {
-    centered(step == FAILED ? error : tr("Rohwerte", "Raw counts"), 31);
-    centered(String("Min ") + smallest, 48);
-    centered(String("Max ") + largest, 64);
-    centered(String(tr("Spanne ", "Range ")) + (largest - smallest), 80);
-    centered(step == FAILED ? String(tr("Unveraendert", "No changes")) :
-             String(tr("Mittel ", "Mean ")) + long(sum/samples), 98);
-    footer(tr("Klick: Menue", "Click: Menu"));
+
   } else if (step == FAILED || step == DONE) {
     centered(step == DONE ? tr("Gespeichert", "Saved") : error, 50);
     centered(step == DONE ? tr("Waage pruefen", "Verify scale") : tr("Unveraendert", "No changes"), 78);
     footer(tr("Klick: Menue", "Click: Menu"));
   } else {
     if (step == REVIEW) {
-      centered(String("Offset ") + candidate.offset, 37);
-      centered(String("ADC/kg ") + String(candidate.factor, 2), 57);
+      centered(tr("Messung fertig","Ready to save"), 37);
+      centered(tareOnly ? String("Tara") : massText(), 57);
       if (!tareOnly) centered(String("Rest ") + String(residual, 3) + " kg", 77);
     } else {
       centered(step == APPLY ? massText() : tr("Ganz entlasten", "Remove load"), 43);
@@ -1392,10 +1380,10 @@ void draw() {
   flushDisplayChanges();
 }
 void tick() {
-  long raw = rotaryEncoder.readEncoder();
+  long raw = Dial::readEncoder();
   long delta = raw - lastEncoderRaw;
   lastEncoderRaw = raw;
-  input(delta, rotaryEncoder.isEncoderButtonClicked());
+  input(delta, Dial::isEncoderButtonClicked());
   if (currentState != ST_CAL) return;
   if (measuring()) measure();
   if (forceDisplayUpdate) { forceDisplayUpdate = false; draw(); }
@@ -1406,20 +1394,23 @@ namespace Sync {
 void preview() {
   u8g2.clearBuffer();
   heading(valLanguage ? "APP / NEW PLAN" : "APP / NEUER PLAN");
-  const char* unit=proposed.unit ? " lbs" : " kg";
-  centered(String(proposed.weight)+unit+"   x "+proposed.sets,34);
-  centered(String(valLanguage?"Hold ":"Halten ")+proposed.hold+" s",50);
-  centered(String("Pause ")+proposed.rest+" s",66);
-  centered(String(valLanguage?"Step ":"Je Satz ")+proposed.dw+unit,82);
-  centered(String(valLanguage?"Step ":"Je Satz ")+proposed.dt+" s",98);
+  int f=proposed.flags;
+  String u=(f & LBS)?"lb":"kg";
+  centered(String(int(proposed.weight))+u+" x"+int(proposed.sets)+"  "+int(proposed.hold)+"/"+int(proposed.rest)+"s",30);
+  centered(String("Step ")+int(proposed.dw)+u+" "+int(proposed.dt)+"s",44);
+  centered(String((f&FREE_RUN)?"Free ":"Target ")+"+/-"+int(proposed.tolerance)+"%",58);
+  centered(String("LED ")+(!(f&LIGHTS)?"off":(f&ACCESSIBLE)?"CB":"RGB")+"  Beep "+((f&SOUND)?String(int(proposed.volume)):String("off")),72);
+  centered(proposed.language?"EN":"DE",86);
+  centered(String((f&ACCESSIBLE)?"CB":"RGB")+"  Vol "+int(proposed.volume)+"/5",101);
   footer(accept ? (valLanguage?"Click: Save":"Klick: Speichern") :
                   (valLanguage?"Click: Reject":"Klick: Ablehnen"));
   flushDisplayChanges();
 }
+
 void finish(Result result) {
   respond(result);
   showing=false;
-  lastEncoderRaw=rotaryEncoder.readEncoder();
+  lastEncoderRaw=Dial::readEncoder();
   forceDisplayUpdate=true;
 }
 bool tick() {
@@ -1429,37 +1420,48 @@ bool tick() {
   const bool linked = bleRunning && bleServer && bleServer->getConnectedCount()==1;
   if (!showing) {
     if (!received || !linked) return false;
+    if (r.bytes[0]==3) {
+      uint32_t stamp; memcpy(&stamp,r.bytes+2,4);
+      if (stamp>=1704067200u && stamp<=2147483647u) {
+        timeval tv={time_t(stamp),0}; settimeofday(&tv,nullptr);
+      }
+      return false;
+    }
     token=r.bytes[1];
     if (currentState!=ST_TOP_MENU && currentState!=ST_MAIN_MENU) {
       respond(BUSY); return false;
     }
     memcpy(&base,r.bytes+2,4);
     memcpy(&proposed,r.bytes+6,sizeof(proposed));
-    if (r.bytes[0]!=1 || !validPlan(proposed)) { respond(INVALID); return false; }
+    if (r.bytes[0]!=2 || !validPlan(proposed)) { respond(INVALID); return false; }
     if (base!=planTag(currentPlan())) { respond(STALE); return false; }
     showing=true;
     accept=false;
     since=millis();
-    lastEncoderRaw=rotaryEncoder.readEncoder();
+    lastEncoderRaw=Dial::readEncoder();
     respond(WAITING);
     preview();
     return true;
   }
   if (!linked || uint32_t(millis()-since)>=30000) { finish(EXPIRED); return true; }
-  long raw=rotaryEncoder.readEncoder();
+  long raw=Dial::readEncoder();
   if (raw!=lastEncoderRaw) {
     lastEncoderRaw=raw;
     accept=!accept;
     preview();
   }
-  if (!rotaryEncoder.isEncoderButtonClicked()) return true;
+  if (!Dial::isEncoderButtonClicked()) return true;
   if (!accept) { finish(REJECTED); return true; }
   if (base!=planTag(currentPlan())) { finish(STALE); return true; }
   if (!preferences.begin("app_cfg",false)) { finish(STORAGE); return true; }
-  bool ok=preferences.putBytes("planV1",&proposed,sizeof(proposed))==sizeof(proposed);
+  bool ok=preferences.putBytes("planV2",&proposed,sizeof(proposed))==sizeof(proposed);
   preferences.end();
   if (!ok) { finish(STORAGE); return true; }
+
+  const bool soundChanged=valBuzzerVol!=proposed.volume || valBuzzerState!=bool(proposed.flags&SOUND);
   applyPlan(proposed);
+
+  if (soundChanged) { Sound::mute(); playBeep(2000,180); }
   lastBleUpdate=millis()-100;
   updateBLE(); // publish new config before the success acknowledgement
   finish(SAVED);
@@ -1471,13 +1473,14 @@ void loop() {
   // 1. Process real-time sensor data constantly
   if (currentState != ST_CAL && isCalibrated) updateLoadCell();
 
-  updateWiFi();
+
+  Sound::tick();
   // Keep the valid system clock even when the radio is disabled.
   bool validTime = time(nullptr) >= 1704067200;
   if (validTime != timeSynced) {
     timeSynced = validTime;
     forceDisplayUpdate = true;
-    if (timeSynced) Serial.println("[WiFi] System time valid");
+    if (timeSynced) resolveTimes();
   }
   updateBLE();
   if (Sync::tick()) { delay(1); return; }
@@ -1488,7 +1491,7 @@ void loop() {
   }
 
   // 3. Process UI Inputs
-  long raw = rotaryEncoder.readEncoder();
+  long raw = Dial::readEncoder();
   long delta = raw - lastEncoderRaw;
   lastEncoderRaw = raw;
   if (delta != 0) {
@@ -1505,11 +1508,12 @@ void loop() {
       }
       if (next != currentIndex) {
         currentIndex = next;
+        if(currentState==ST_EDIT_BUZ_VOL) Sound::emit(2000,130,currentIndex);
         forceDisplayUpdate = true;
       }
     }
   }
-  if (rotaryEncoder.isEncoderButtonClicked()) {
+  if (Dial::isEncoderButtonClicked()) {
     handleButtonClick();
     forceDisplayUpdate = true;
     // Cal::tick owns the screen from now on. Do not consume its first redraw
@@ -1561,7 +1565,8 @@ void loop() {
       case ST_SCALE_READ:
         heading(valLanguage == 0 ? "WAAGE" : "SCALE");
         u8g2.setFont(u8g2_font_9x15_te);
-        centered(String(currentWeight, 1) + " " + weightUnit(), 70);
+        if(sensorFresh()) centered(String(currentWeight, 1) + " " + weightUnit(), 70);
+        else centered("HX711 ?",70);
         footer(valLanguage == 0 ? "Klick = Zurueck" : "Click = Back");
         break;
 
@@ -1569,15 +1574,8 @@ void loop() {
       // [FIX] This screen previously ignored valLanguage entirely and always
       // showed German text, unlike every other screen in the app.
       case ST_CONN_STATUS:
-        u8g2.setCursor(0, 15); u8g2.print(valLanguage == 0 ? "WLAN Status:" : "WiFi Status:");
-        u8g2.setCursor(0, 30);
-        if (WiFi.status() == WL_CONNECTED) {
-          u8g2.print(valLanguage == 0 ? "Verbunden!" : "Connected!");
-          u8g2.setCursor(0, 45); u8g2.print(WiFi.localIP().toString().c_str());
-        } else {
-          if (valWlanState == 1) u8g2.print(valLanguage == 0 ? "Verbinde..." : "Connecting...");
-          else u8g2.print(valLanguage == 0 ? "WLAN ist AUS" : "WiFi is OFF");
-        }
+        heading("Clock / BLE");
+        centered(timeSynced ? "OK" : "Sync via App", 55);
         footer(valLanguage == 0 ? "Klick = Zurueck" : "Click = Back");
         break;
 
@@ -1631,14 +1629,14 @@ void loop() {
             // Render Rank & Weight
             u8g2.setCursor(0, yBase);
             u8g2.print(p+1); u8g2.print(". ");
-            u8g2.print(leaderboard[p].maxWeight, 1); u8g2.print(valUnit == 0 ? " kg" : " lbs");
+            u8g2.print(leaderboard[p].maxWeight*(valUnit?2.20462f:1.0f), 1); u8g2.print(valUnit == 0 ? " kg" : " lbs");
 
             // Render Date & Time under the weight
             u8g2.setCursor(18, yBase + 11);
             if (leaderboard[p].timestamp >= 1704067200) { // Plausible NTP time check
               struct tm * timeinfo = localtime(&leaderboard[p].timestamp);
               char tBuf[24];
-              strftime(tBuf, sizeof(tBuf), "%d.%m.%y %H:%M", timeinfo);
+              strftime(tBuf, sizeof(tBuf), "%d.%m.%Y %H:%M", timeinfo);
               u8g2.print(tBuf);
             } else {
               u8g2.print("--.--.-- --:--"); // Fallback if no network time was acquired
@@ -1658,4 +1656,3 @@ void loop() {
   // Yield to FreeRTOS without adding a 10 ms input polling delay.
   delay(1);
 }
-//test comment
