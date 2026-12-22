@@ -27,3 +27,4 @@ speichere die kurven für alle leaderboard einträge, falls das nicht zu viel sp
 ---------------
 
 löschen von leaderboardeinträgen soll möglich sein.
+speichere die leaderboardkurven auch auf dem esp32 und sie sollen dort auch abrufbar sein, ähnlich wie in der app

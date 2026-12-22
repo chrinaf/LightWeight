@@ -258,6 +258,10 @@ struct LbEntry {
   float maxWeight;          // The maximum pulled weight
   time_t timestamp;         // Unix timestamp representing date and time
 } leaderboard[MAX_LEADERBOARD];
+struct SavedCurve { uint16_t count; uint16_t samples[128]; };
+SavedCurve curves[MAX_LEADERBOARD] = {};
+struct ScoreArchive { LbEntry entries[MAX_LEADERBOARD]; SavedCurve curves[MAX_LEADERBOARD]; };
+static ScoreArchive archive;
 
 // --- TRAINING STATES & LOGIC ---
 enum TrainingPhase { TR_WORK, TR_PAUSE, TR_FINISHED };
@@ -418,7 +422,11 @@ bool saveConfig() {
 // Writes only the leaderboard array to flash. Called after a new high score.
 void saveLeaderboard() {
   preferences.begin("app_cfg", false);
-  preferences.putBytes("leaderboard", leaderboard, sizeof(leaderboard));
+  memcpy(archive.entries, leaderboard, sizeof(leaderboard));
+  memcpy(archive.curves, curves, sizeof(curves));
+  if (preferences.putBytes("scoresV7", &archive, sizeof(archive)) != sizeof(archive)) {
+    Serial.println("Leaderboard storage failed");
+  }
   preferences.end();
 }
 
@@ -468,7 +476,11 @@ void loadSettings() {
   isCalibrated = preferences.getBool("calibrated", false);
 
   // Load leaderboard. If size mismatches or doesn't exist, fill with 0
-  if (preferences.getBytesLength("leaderboard") == sizeof(leaderboard)) {
+  if (preferences.getBytesLength("scoresV7") == sizeof(archive) && preferences.getBytes("scoresV7", &archive, sizeof(archive)) == sizeof(archive)) {
+    memcpy(leaderboard, archive.entries, sizeof(leaderboard));
+    memcpy(curves, archive.curves, sizeof(curves));
+    for (auto &c : curves) if (c.count > 128) c.count = 0;
+  } else if (preferences.getBytesLength("leaderboard") == sizeof(leaderboard)) {
     preferences.getBytes("leaderboard", leaderboard, sizeof(leaderboard));
   } else {
     for(int i=0; i<MAX_LEADERBOARD; i++) leaderboard[i].maxWeight = 0;
@@ -483,6 +495,7 @@ NimBLECharacteristic* bleLive = nullptr;
 NimBLECharacteristic* bleConfig = nullptr;
 NimBLECharacteristic* settingsV2=nullptr;
 NimBLECharacteristic* scores=nullptr;
+NimBLECharacteristic* curveChars[MAX_LEADERBOARD]={};
 bool scoresDirty=true;
 bool bleRunning = false;
 unsigned long lastBleUpdate = 0;
@@ -531,6 +544,10 @@ void manageBLE() {
       bleConfig = service->createCharacteristic("7e570003-5a10-4a80-9000-000000000001", NIMBLE_PROPERTY::READ);
       settingsV2=service->createCharacteristic("7e570006-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
       scores=service->createCharacteristic("7e570007-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
+      for (int i=0;i<MAX_LEADERBOARD;i++) {
+        char uuid[37]; snprintf(uuid,sizeof(uuid),"7e5700%02x-5a10-4a80-9000-000000000001",16+i);
+        curveChars[i]=service->createCharacteristic(uuid,NIMBLE_PROPERTY::READ);
+      }
       Sync::setupService(service);
       service->start();
       NimBLEDevice::getAdvertising()->addServiceUUID(service->getUUID());
@@ -576,6 +593,13 @@ void updateBLE() {
       uint32_t stamp=leaderboard[i].timestamp>=1704067200 ? uint32_t(leaderboard[i].timestamp) : 0;
       memcpy(list+1+8*i,&leaderboard[i].maxWeight,4);
       memcpy(list+5+8*i,&stamp,4);
+    }
+    for(int i=0;i<MAX_LEADERBOARD;i++) {
+      uint8_t data[266]={};
+      memcpy(data,list+1+8*i,8);
+      memcpy(data+8,&curves[i].count,2);
+      memcpy(data+10,curves[i].samples,2*curves[i].count);
+      curveChars[i]->setValue(data,10+2*curves[i].count);
     }
     scores->setValue(list,sizeof(list)); scoresDirty=false;
   }
@@ -651,8 +675,14 @@ void addLeaderboardEntry(float newMax) {
   for (int i = 0; i < MAX_LEADERBOARD; i++) {
     if (newMax > leaderboard[i].maxWeight) {
       // Shift lower entries down
-      for (int j = MAX_LEADERBOARD - 1; j > i; j--) { leaderboard[j]=leaderboard[j-1]; pendingUs[j]=pendingUs[j-1]; }
+      for (int j = MAX_LEADERBOARD - 1; j > i; j--) { leaderboard[j]=leaderboard[j-1]; curves[j]=curves[j-1]; pendingUs[j]=pendingUs[j-1]; }
       leaderboard[i].maxWeight = newMax;
+      curves[i]={};
+      curves[i].count=constrain(perfCurveCount,0,128);
+      for(int k=0;k<curves[i].count;k++) {
+        float kg=perfCurve[k]/(valUnit?2.20462f:1.0f);
+        curves[i].samples[k]=uint16_t(lroundf(constrain(kg,0.0f,655.35f)*100));
+      }
       time_t now; time(&now);
       pendingUs[i]=now>=1704067200 ? 0 : esp_timer_get_time();
       scoresDirty=true;
@@ -751,10 +781,10 @@ void handleButtonClick() {
       case 6: valBuzzerState = !valBuzzerState; if(storeChange()) { if (!valBuzzerState) Sound::mute(); else playBeep(2000,220); } break;
       case 7: transitionToEdit(ST_EDIT_BUZ_VOL, valBuzzerVol, 1, 5); break;
       case 8: valLEDState = !valLEDState; storeChange(); break;
-      case 9: transitionToEdit(ST_EDIT_LED_SCHEME, valLEDScheme, 0, 1); break;
+      case 9: valLEDScheme=1-valLEDScheme; storeChange(); break;
       case 10: currentState=ST_CONN_STATUS; break;
       case 11: valBTState = !valBTState; if(storeChange()) manageBLE(); break;
-      case 12: transitionToEdit(ST_EDIT_LANGUAGE, valLanguage, 0, 1); break;
+      case 12: valLanguage=1-valLanguage; storeChange(); break;
       case 13: {
         Plan p=currentPlan();
         float factor=valUnit?1.0f/2.20462f:2.20462f;
@@ -763,7 +793,7 @@ void handleButtonClick() {
         else { applyPlan(p); storeChange(); }
         break;
       }
-      case 14: transitionToEdit(ST_EDIT_TIMING,valFreeRun,0,1); break;
+      case 14: valFreeRun=1-valFreeRun; storeChange(); break;
       case 15: transitionToEdit(ST_EDIT_TOL,valTolerance,2,20); break;
       case 16: transitionToMenu(ST_TOP_MENU,4,NUM_TOP_ITEMS); break;
 
@@ -790,6 +820,9 @@ void handleButtonClick() {
       addLeaderboardEntry(perfMaxWeight);
       transitionToMenu(ST_SUB_PERF, subMenuIndex, NUM_SUB_PERF_ITEMS);
     }
+  }
+  else if (currentState == ST_CONN_STATUS) {
+    transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
   }
   else if (currentState == ST_PERF_RESULTS || currentState == ST_PERF_LEADERBOARD) {
     transitionToMenu(ST_SUB_PERF, subMenuIndex, NUM_SUB_PERF_ITEMS);
@@ -1059,6 +1092,12 @@ void drawTrainingScreen() {
   footer(valLanguage == 0 ? "Klick = Beenden" : "Click = Exit");
 }
 String editValue();
+String clockText(const char* format) {
+  if (!timeSynced) return "BLE?";
+  time_t now=time(nullptr); struct tm local; char buf[24];
+  if (!localtime_r(&now,&local) || !strftime(buf,sizeof(buf),format,&local)) return "BLE?";
+  return String(buf);
+}
 String menuValue(int i) {
   if (editingValue && i == mainMenuIndex) return editValue();
   if (currentState != ST_MAIN_MENU && !editingValue) return "";
@@ -1073,7 +1112,7 @@ String menuValue(int i) {
     case 7: return String(valBuzzerVol)+"/5";
     case 8: return onOff(valLEDState);
     case 9: return valLEDScheme ? "CB" : "Std.";
-    case 10: return timeSynced ? "OK" : "BLE?";
+    case 10: return clockText("%H:%M");
     case 11: return !valBTState ? "off" : bleServer && bleServer->getConnectedCount() ? "OK" : "on";
     case 12: return LANG_OPT[valLanguage];
     case 13: return weightUnit();
@@ -1575,7 +1614,8 @@ void loop() {
       // showed German text, unlike every other screen in the app.
       case ST_CONN_STATUS:
         heading("Clock / BLE");
-        centered(timeSynced ? "OK" : "Sync via App", 55);
+        centered(timeSynced ? clockText("%H:%M:%S") : String("Sync via App"), 55);
+        if(timeSynced) centered(clockText("%d.%m.%Y"), 75);
         footer(valLanguage == 0 ? "Klick = Zurueck" : "Click = Back");
         break;
 
