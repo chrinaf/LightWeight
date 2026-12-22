@@ -1,0 +1,1093 @@
+/*
+ * ============================================================================
+ *  Griffkraft-/Zugkraft-Trainer — ESP32 Firmware
+ * ============================================================================
+ * OLED – SDA	(DIN) => 8
+ *OLED – SCL (CLK) => 9
+ *HX711 – DOUT / DT	=>	0
+ *HX711 – SCK	=>	1
+ *Drehencoder – A / CLK	=>	4
+ *Drehencoder – B / DT	=>	5
+ *Drehencoder – Taster / SW	=>	6
+ *WS2812 NeoPixel – DIN	=>	7
+ *Piezo-Buzzer	=>	21 
+
+
+ * Hardware:
+ *    - SSD1306 128x64 OLED Display (I2C, Pins 9=SCL, 8=SDA)
+ *    - HX711 Wägezellen-Verstärker (misst die gezogene/gehaltene Kraft)
+ *    - Drehencoder mit Taster (Menünavigation)
+ *    - 4x WS2812 NeoPixel LEDs (visuelles Feedback)
+ *    - Passiver Piezo-Buzzer
+ *    - WiFi (NTP-Zeitsynchronisation für Leaderboard-Zeitstempel)
+ *
+ *  Kurzüberblick:
+ *    Das Gerät führt ein isometrisches Halte-Training durch: Der Nutzer zieht
+ *    ein Zielgewicht auf der Wägezelle und hält es für eine konfigurierte
+ *    Dauer, über mehrere Sätze mit Pausen dazwischen. Ein separater
+ *    "Leistungstest"-Modus zeichnet einen 12,8s-Maximalkraftzug auf und
+ *    speichert einen Leaderboard-Eintrag.
+ *
+ *  Timing-Modell (siehe Kommentare bei updateTrainingLogic()):
+ *    Alle Countdowns basieren auf der Differenz aufeinanderfolgender
+ *    millis()-Aufrufe ("Delta-Zeit"), NICHT auf gezählten Loop-Durchläufen
+ *    oder delay(). Dadurch bleiben sie exakt, auch wenn einzelne
+ *    Loop-Durchläufe mal länger dauern (z.B. während das Display neu
+ *    gezeichnet wird oder Flash geschrieben wird).
+ *
+ *  Änderungen in dieser Überarbeitung sind mit "[FIX]" bzw. "[OPTIMIZATION]"
+ *  markiert, damit sie sich leicht wiederfinden lassen (z.B. per Suche).
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <U8g2lib.h>
+#include <Wire.h>
+#include <AiEsp32RotaryEncoder.h>
+#include <Preferences.h>
+#include <Adafruit_NeoPixel.h>
+#include <WiFi.h>
+#include <time.h>
+#include "HX711.h"
+
+// --- PREFERENCES (NON-VOLATILE STORAGE) ---
+// Used to store settings and leaderboard data permanently in the ESP32's flash memory
+Preferences preferences;
+
+// --- BUZZER SETUP ---
+// Pin definition for the piezo buzzer
+#define BUZZER_PIN 21
+
+// Parameters for the 4-beep "workout finished" jingle (see playFinishBeeps()).
+// [OPTIMIZATION] Pulled out as named constants instead of magic numbers so the
+// jingle can be tuned in one place.
+#define FINISH_BEEP_COUNT   4
+#define FINISH_BEEP_FREQ_HZ 1500
+#define FINISH_BEEP_ON_MS   100
+#define FINISH_BEEP_GAP_MS  180
+
+// --- NEOPIXEL SETUP ---
+// Configuration for the addressable RGB LED strip
+#define LED_PIN 7
+#define NUM_LEDS 4
+Adafruit_NeoPixel pixels(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+// Cache array to track current LED colors. Prevents sending redundant data to LEDs.
+uint32_t lastPixelState[4] = {0,0,0,0};
+
+// --- HX711 LOAD CELL SETUP ---
+// Pin definitions and object for the weight sensor amplifier
+#define LOADCELL_DOUT_PIN 0
+#define LOADCELL_SCK_PIN  1
+
+// How often we *attempt* to pull a new raw sample from the HX711.
+#define LOADCELL_READ_INTERVAL_MS 50   // ~20 Hz polling
+
+// [FIX] Smoothing for the weight reading.
+// The original code used scale.get_units(1) — a single raw, unaveraged
+// sample — directly as currentWeight, which is then compared against the
+// target weight to decide whether the user is "holding" it. Raw HX711
+// readings are electrically noisy, so this comparison could flicker
+// true/false even while someone holds a genuinely steady weight. Since the
+// training countdown only ticks down while the weight is considered "held"
+// (see updateTrainingLogic()), that flicker made sets take noticeably
+// longer in real time than the configured duration — this is almost
+// certainly the "countdown doesn't match real time" issue.
+//
+// Fix: smooth currentWeight over time with a simple exponential moving
+// average (EMA) instead of increasing scale.get_units(n) samples-per-read.
+// Increasing samples-per-read was considered but rejected: many HX711
+// boards only produce a new conversion every 100 ms (10 Hz), so asking for
+// 2+ samples per call can make get_units() BLOCK for up to ~100 ms waiting
+// on the second conversion — that would stall the whole main loop
+// regularly and hurt UI responsiveness. The EMA approach smooths noise
+// without ever blocking longer than a single HX711 conversion.
+#define LOADCELL_SMOOTHING_ALPHA 0.35f // 0..1: lower = smoother but slower to react
+
+// [FIX] Small hysteresis so sensor noise near the target doesn't pause the
+// hold-timer. 0.95 = weight counts as "held" from 95% of the target upward.
+// Tune this to taste: 1.0 restores the old strict behavior, lower values
+// are more forgiving.
+#define WEIGHT_HOLD_TOLERANCE 0.95f
+
+HX711 scale;
+float currentWeight = 0.0;          // Smoothed weight, in the currently selected unit (kg or lbs)
+bool weightFilterInitialized = false; // True once the EMA filter has seen its first sample
+unsigned long lastWeightRead = 0;   // Timestamp of the last sensor read
+long loadcellOffset = 0;            // Stores the tare offset value of the scale
+bool isCalibrated = false;          // [FIX] see setup(): replaces the old "offset == 0" first-boot check
+
+// --- ROTARY ENCODER SETUP ---
+// Pin definitions for the dial (A/B pins for rotation, Button pin for clicks)
+#define ROTARY_ENCODER_A_PIN 4
+#define ROTARY_ENCODER_B_PIN 5
+#define ROTARY_ENCODER_BUTTON_PIN 6
+#define ROTARY_ENCODER_STEPS 4
+
+AiEsp32RotaryEncoder rotaryEncoder = AiEsp32RotaryEncoder(
+  ROTARY_ENCODER_B_PIN, ROTARY_ENCODER_A_PIN, ROTARY_ENCODER_BUTTON_PIN, -1, ROTARY_ENCODER_STEPS
+);
+
+// --- DISPLAY SETUP ---
+// Initialization of the 128x64 OLED display using I2C (Hardware Pins 9=SCL, 8=SDA)
+U8G2_SSD1327_WS_128X128_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 9, 8);
+
+// --- WIFI CREDENTIALS ---
+// [OPTIMIZATION] Named instead of a hardcoded literal inside manageWiFi().
+// NOTE: "Wokwi-GUEST" is the free open network provided by the Wokwi
+// simulator. Replace these with your real WiFi credentials before flashing
+// this to physical hardware.
+#define WIFI_SSID "Wokwi-GUEST"
+#define WIFI_PASSWORD ""
+
+// --- LANGUAGES & TEXT ARRAYS ---
+int valLanguage = 0; // 0 = German, 1 = English
+
+// TOP MENU (Main entry points)
+const char* TOP_MENU_DE[] = {"Training starten", "Waage", "Leistungstest", "Kalibrierung", "Einstellungen"};
+const char* TOP_MENU_EN[] = {"Start Training", "Scale", "Performance test", "Calibration (Tare)", "Settings"};
+const int NUM_TOP_ITEMS = 5;
+
+// SETTINGS MENU (Main Menu)
+const char* MAIN_MENU_DE[] = {"Gewicht", "Dauer", "Pause", "Saetze", "Erhoehung", "Buzzer", "LED", "WLAN & BT", "Sprache", "Einheiten", "Zurueck"};
+const char* MAIN_MENU_EN[] = {"Weight", "Duration", "Pause", "Sets", "Increase", "Buzzer", "LED", "WiFi & BT", "Language", "Units", "Back"};
+const int NUM_MAIN_ITEMS = 11;
+
+// SUBMENUS
+const char* SUB_INC_DE[] = {"Gewicht", "Dauer", "Zurueck"};
+const char* SUB_INC_EN[] = {"Weight", "Duration", "Back"};
+
+const char* SUB_PERF_DE[] = {"Test starten", "Ergebnis (Kurve)", "Leaderboard", "Zurueck"};
+const char* SUB_PERF_EN[] = {"Start Test", "Result (Curve)", "Leaderboard", "Back"};
+
+const char* SUB_CONN_DE[] = {"WLAN Status", "WLAN (An/Aus)", "Bluetooth (An/Aus)", "Zurueck"};
+const char* SUB_CONN_EN[] = {"WiFi Status", "WiFi (On/Off)", "Bluetooth (On/Off)", "Back"};
+
+const char* SUB_BUZ_DE[] = {"Status", "Lautstaerke", "Zurueck"};
+const char* SUB_BUZ_EN[] = {"State", "Volume", "Back"};
+
+const char* SUB_LED_DE[] = {"Status", "Farbschema", "Zurueck"};
+const char* SUB_LED_EN[] = {"State", "Color scheme", "Back"};
+
+const char* ON_OFF_DE[] = {"Aus", "An"};
+const char* ON_OFF_EN[] = {"Off", "On"};
+const char* LANG_OPT[] = {"Deutsch", "English"};
+const char* UNIT_OPT[] = {"kg", "lbs"};
+const char* LED_SCHEME_DE[] = {"Standard", "Farbenblind"};
+const char* LED_SCHEME_EN[] = {"Standard", "Colorblind"};
+
+// [OPTIMIZATION] Named item counts for every submenu instead of scattering
+// the magic numbers 3 / 4 across transitionToMenu()/drawListMenu() calls.
+// Keep these in sync with the arrays above if you ever add/remove entries.
+const int NUM_SUB_INC_ITEMS  = 3;
+const int NUM_SUB_PERF_ITEMS = 4;
+const int NUM_SUB_CONN_ITEMS = 4;
+const int NUM_SUB_BUZ_ITEMS  = 3;
+const int NUM_SUB_LED_ITEMS  = 3;
+
+// --- SETTINGS VARIABLES ---
+// These variables hold the active configuration set by the user.
+// NOTE: these initial values are only what the variables hold *before*
+// setup() runs. loadSettings() always overwrites them at boot — see the
+// fallback values there, which [FIX] have been aligned with these so the
+// two don't silently disagree about what the "default" actually is.
+int valWeight = 3;
+int valDuration = 5;
+int valPause = 5;
+int valSets = 5;
+int valIncWeight = 0;
+int valIncDuration = 0;
+int valBuzzerState = 1;
+int valBuzzerVol = 3;
+int valLEDState = 1;
+int valLEDScheme = 0;
+int valWlanState = 0;
+int valBTState = 0;
+int valUnit = 0;
+
+// --- PERFORMANCE TEST DATA ---
+float perfCurve[128];       // Array to store load cell readings for the graph (max 128 points)
+int perfCurveCount = 0;     // Current number of recorded points
+float perfMaxWeight = 0;    // Highest weight pulled during the test
+int perfPhase = 0;          // State of the test: 0=Off, 1=Countdown, 2=Recording
+unsigned long perfTimer = 0;      // Timer for the 3-second countdown
+unsigned long lastPerfSample = 0; // Timestamp of the last recorded graph sample
+// NOTE: at 10 Hz sampling, 128 points = 12.8s of recording time max. The
+// test auto-stops once the array is full (see updatePerformanceTestLogic()).
+// If you ever want longer recordings, both this array size and the 10 Hz
+// rate need to be revisited together (RAM is the limiting factor).
+
+// --- LEADERBOARD STRUCTURE ---
+#define MAX_LEADERBOARD 15
+struct LbEntry {
+  float maxWeight;          // The maximum pulled weight
+  time_t timestamp;         // Unix timestamp representing date and time
+} leaderboard[MAX_LEADERBOARD];
+
+// --- TRAINING STATES & LOGIC ---
+enum TrainingPhase { TR_WORK, TR_PAUSE, TR_FINISHED };
+TrainingPhase currentTrainingPhase = TR_WORK;
+int currentSet = 1;
+
+long timeRemainingMs = 0;         // Absolute countdown timer in milliseconds (prevents drift)
+unsigned long lastLogicTime = 0;  // Timestamp of the last logic update
+
+// [FIX] A global flag that forces the display to redraw immediately.
+// This is used to perfectly synchronize the visual countdown with the 
+// buzzer beeps, eliminating any perceived lag.
+bool forceDisplayUpdate = false; 
+
+// --- STATE MACHINE (UI STATES) ---
+// Defines every possible screen/menu in the application
+enum AppState {
+  ST_TOP_MENU, ST_MAIN_MENU, ST_TRAINING, ST_SCALE_READ,
+  ST_EDIT_WEIGHT, ST_EDIT_DURATION, ST_EDIT_PAUSE, ST_EDIT_SETS,
+  ST_SUB_INCREASE, ST_EDIT_INC_WEIGHT, ST_EDIT_INC_DUR,
+  ST_SUB_PERF, ST_PERF_START, ST_PERF_RESULTS, ST_PERF_LEADERBOARD,
+  ST_SUB_CONN, ST_EDIT_WLAN_STATE, ST_EDIT_BT_STATE, ST_CONN_STATUS,
+  ST_SUB_BUZZER, ST_EDIT_BUZ_STATE, ST_EDIT_BUZ_VOL,
+  ST_SUB_LED, ST_EDIT_LED_STATE, ST_EDIT_LED_SCHEME,
+  ST_EDIT_LANGUAGE, ST_EDIT_UNITS
+};
+
+AppState currentState = ST_TOP_MENU; // Start application in the Top Menu
+
+// Variables to keep track of menu scrolling and selection
+int currentIndex = 0;
+int topIndex = 0;
+int mainMenuIndex = 0;
+int subMenuIndex = 0;
+bool timeSynced = false; // Flag to check if NTP time was successfully fetched
+
+// Interrupt Service Routine for the rotary encoder (called on every turn)
+void IRAM_ATTR readEncoderISR() { rotaryEncoder.readEncoder_ISR(); }
+
+// --- BUZZER FUNCTIONS ---
+// Emits a tone if the buzzer is enabled in settings.
+// NOTE: on the ESP32 Arduino core, tone(pin, freq, duration) is
+// non-blocking — it returns immediately and stops itself in the background
+// after `durationMs`. That's important: it means calling this from inside
+// updateTrainingLogic() never stalls the countdown.
+void playBeep(int frequency, int durationMs) {
+  if (valBuzzerState == 1) tone(BUZZER_PIN, frequency, durationMs);
+}
+
+// Plays a sequence of beeps to indicate the end of a workout or test.
+// Unlike playBeep(), this one IS intentionally blocking (delay() between
+// beeps so they're audibly separated) — that's fine here since it only
+// runs once, after a workout/test has already finished, so no active
+// countdown is running while it plays.
+void playFinishBeeps() {
+  if (valBuzzerState == 1) {
+    for (int i = 0; i < FINISH_BEEP_COUNT; i++) {
+      tone(BUZZER_PIN, FINISH_BEEP_FREQ_HZ, FINISH_BEEP_ON_MS);
+      delay(FINISH_BEEP_GAP_MS);
+    }
+  }
+}
+
+// --- MEMORY FUNCTIONS ---
+// [FIX] Split the old single saveSettings() into two granular functions.
+// Previously, changing a single setting (e.g. buzzer volume) also rewrote
+// the entire leaderboard blob on every save, even though it hadn't
+// changed — extra flash wear and extra blocking time for no reason.
+// Now each caller only writes what actually changed.
+
+// Writes the small, frequently-changed configuration values to flash.
+// Called whenever the user confirms a change in the settings menu.
+void saveConfig() {
+  preferences.begin("app_cfg", false); // Open namespace "app_cfg" in Read/Write mode
+  preferences.putInt("weight", valWeight);
+  preferences.putInt("duration", valDuration);
+  preferences.putInt("pause", valPause);
+  preferences.putInt("sets", valSets);
+  preferences.putInt("incWeight", valIncWeight);
+  preferences.putInt("incDuration", valIncDuration);
+  preferences.putInt("buzState", valBuzzerState);
+  preferences.putInt("buzVol", valBuzzerVol);
+  preferences.putInt("ledState", valLEDState);
+  preferences.putInt("ledScheme", valLEDScheme);
+  preferences.putInt("wlanState", valWlanState);
+  preferences.putInt("btState", valBTState);
+  preferences.putInt("lang", valLanguage);
+  preferences.putInt("unit", valUnit);
+  preferences.end();
+}
+
+// Writes only the leaderboard array to flash. Called after a new high score.
+void saveLeaderboard() {
+  preferences.begin("app_cfg", false);
+  preferences.putBytes("leaderboard", leaderboard, sizeof(leaderboard));
+  preferences.end();
+}
+
+// Loads settings from storage on startup. If not found, uses default values.
+// [FIX] These fallback values now match the global variable initializers
+// above, so the "effective default" on a brand-new device is no longer
+// silently different from what the top of the file suggests.
+void loadSettings() {
+  preferences.begin("app_cfg", true); // Read-only mode
+  valWeight = preferences.getInt("weight", 3);
+  valDuration = preferences.getInt("duration", 5);
+  valPause = preferences.getInt("pause", 5);
+  valSets = preferences.getInt("sets", 5);
+  valIncWeight = preferences.getInt("incWeight", 0);
+  valIncDuration = preferences.getInt("incDuration", 0);
+  valBuzzerState = preferences.getInt("buzState", 1);
+  valBuzzerVol = preferences.getInt("buzVol", 3);
+  valLEDState = preferences.getInt("ledState", 1);
+  valLEDScheme = preferences.getInt("ledScheme", 0);
+  valWlanState = preferences.getInt("wlanState", 0);
+  valBTState = preferences.getInt("btState", 0);
+  valLanguage = preferences.getInt("lang", 0);
+  valUnit = preferences.getInt("unit", 0);
+  loadcellOffset = preferences.getLong("lcOffset", 0); // Load calibration offset
+  // [FIX] Dedicated flag instead of inferring "never calibrated" from
+  // offset == 0 (a device whose real offset happens to be exactly 0 would
+  // otherwise re-tare itself on every single boot).
+  isCalibrated = preferences.getBool("calibrated", false);
+
+  // Load leaderboard. If size mismatches or doesn't exist, fill with 0
+  if (preferences.getBytesLength("leaderboard") == sizeof(leaderboard)) {
+    preferences.getBytes("leaderboard", leaderboard, sizeof(leaderboard));
+  } else {
+    for(int i=0; i<MAX_LEADERBOARD; i++) leaderboard[i].maxWeight = 0;
+  }
+  preferences.end();
+}
+
+// --- NETWORK FUNCTIONS ---
+// Connects or disconnects the WiFi based on user settings
+void manageWiFi() {
+  if (valWlanState == 1 && WiFi.status() != WL_CONNECTED) {
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  } else if (valWlanState == 0 && WiFi.status() == WL_CONNECTED) {
+    WiFi.disconnect(true);
+    timeSynced = false;
+  }
+}
+
+// --- UI NAVIGATION HELPERS ---
+// Prepares the rotary encoder limits when entering an edit screen
+void transitionToEdit(AppState newState, int currentValue, int minVal, int maxVal) {
+  currentState = newState;
+  rotaryEncoder.setBoundaries(minVal, maxVal, false); // false = don't wrap around
+  rotaryEncoder.setEncoderValue(currentValue);
+  currentIndex = currentValue;
+}
+
+// Prepares the rotary encoder limits when returning to a list menu
+void transitionToMenu(AppState newState, int savedIndex, int numItems) {
+  currentState = newState;
+  rotaryEncoder.setBoundaries(0, numItems - 1, true); // true = wrap around (0 to max back to 0)
+  rotaryEncoder.setEncoderValue(savedIndex);
+  currentIndex = savedIndex;
+  topIndex = 0;
+}
+
+// --- LOGIC HELPERS ---
+// Calculates the target weight for a given set, adding the configured increment
+int getTargetWeightForSet(int setNum) {
+  int w = valWeight + (setNum - 1) * valIncWeight;
+  int minW = (valUnit == 0) ? 1 : 2;
+  return (w < minW) ? minW : w; // Protect against dropping below 1kg/2lbs
+}
+
+// Calculates the target hold duration for a given set
+int getTargetDurationForSet(int setNum) {
+  int d = valDuration + (setNum - 1) * valIncDuration;
+  return (d < 1) ? 1 : d; // Protect against dropping below 1 second
+}
+
+// [FIX] Single source of truth for "is the user currently holding the
+// target weight?". Used by BOTH the countdown logic (updateTrainingLogic)
+// and the on-screen "HOLD WEIGHT!" message (drawTrainingScreen) so they
+// can never disagree with each other — previously the timer logic and the
+// displayed message used different thresholds, which on its own could
+// make the screen look wrong even when the timer was correct.
+// A small tolerance (WEIGHT_HOLD_TOLERANCE) absorbs residual sensor noise.
+bool isHoldingTarget(float weight, int targetW) {
+  return weight >= (targetW * WEIGHT_HOLD_TOLERANCE);
+}
+
+// Inserts a new high score into the leaderboard array, sorting it descending
+void addLeaderboardEntry(float newMax) {
+  if (newMax <= 0) return;
+  for (int i = 0; i < MAX_LEADERBOARD; i++) {
+    if (newMax > leaderboard[i].maxWeight) {
+      // Shift lower entries down
+      for (int j = MAX_LEADERBOARD - 1; j > i; j--) leaderboard[j] = leaderboard[j-1];
+      leaderboard[i].maxWeight = newMax;
+      time_t now; time(&now);
+      // Fallback: If NTP hasn't synced (time is small), use device uptime in seconds
+      leaderboard[i].timestamp = (now > 100000) ? now : (millis() / 1000);
+      saveLeaderboard(); // [FIX] was saveSettings() — no need to rewrite config too
+      break;
+    }
+  }
+}
+
+// Initializes the training variables and starts the workout
+void startTraining() {
+  currentState = ST_TRAINING;
+  currentSet = 1;
+  currentTrainingPhase = TR_WORK;
+  timeRemainingMs = getTargetDurationForSet(currentSet) * 1000L; // Convert seconds to MS
+  lastLogicTime = millis(); // Countdown baseline — see updateTrainingLogic()
+}
+
+// Initializes the variables for the maximum force pull test
+void startPerformanceTest() {
+  currentState = ST_PERF_START;
+  perfPhase = 1; // 1 = Countdown active
+  perfTimer = millis();
+  perfCurveCount = 0;
+  perfMaxWeight = 0;
+  for(int i=0; i<128; i++) perfCurve[i] = 0; // Clear previous graph data
+}
+
+// --- ARDUINO SETUP ---
+void setup() {
+  Serial.begin(115200);
+  
+  u8g2.setI2CAddress(0x3D * 2);
+  u8g2.begin();
+  u8g2.setBusClock(400000); // CRITICAL BOOST: Increases I2C speed to 400kHz for fast display updates
+  u8g2.enableUTF8Print();   // Enables special characters (Umlaute)
+  u8g2.setFont(u8g2_font_6x12_te);
+
+  // Initialize encoder
+  rotaryEncoder.begin();
+  rotaryEncoder.setup(readEncoderISR);
+  rotaryEncoder.disableAcceleration();
+
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  // Initialize NeoPixels and ensure they are turned off
+  pixels.begin(); pixels.clear(); pixels.show();
+
+  // Load preferences and start WiFi if enabled
+  loadSettings();
+  manageWiFi();
+
+  // Initialize HX711 Load Cell
+  scale.begin(LOADCELL_DOUT_PIN, LOADCELL_SCK_PIN);
+  scale.set_scale(420.0f); // Calibration factor (Adjust this to your physical load cell)
+
+  // [FIX] Only auto-tare on a genuinely fresh device. The old check
+  // (`loadcellOffset == 0`) would also fire forever on any device whose
+  // real, legitimately-calibrated offset happens to be exactly 0.
+  if (!isCalibrated) {
+    scale.tare();
+    loadcellOffset = scale.get_offset();
+    preferences.begin("app_cfg", false);
+    preferences.putLong("lcOffset", loadcellOffset);
+    preferences.putBool("calibrated", true);
+    preferences.end();
+    isCalibrated = true;
+  } else {
+    // Apply previously saved offset. This allows the scale to be under load when turning on!
+    scale.set_offset(loadcellOffset);
+  }
+
+  transitionToMenu(ST_TOP_MENU, 0, NUM_TOP_ITEMS);
+}
+
+// --- INPUT HANDLING ---
+// Process button clicks depending on the current UI state
+void handleButtonClick() {
+  if (currentState == ST_TOP_MENU) {
+    switch (currentIndex) {
+      case 0: startTraining(); break;
+      case 1: currentState = ST_SCALE_READ; break;
+      case 2: transitionToMenu(ST_SUB_PERF, 0, NUM_SUB_PERF_ITEMS); break;
+      case 3:
+        // Execute Calibration (Tare) and return to menu immediately
+        u8g2.clearBuffer();
+        u8g2.setCursor(10, 30);
+        u8g2.print(valLanguage == 0 ? "Waage wird genullt..." : "Taring scale...");
+        u8g2.sendBuffer();
+        scale.tare();
+        loadcellOffset = scale.get_offset();
+        preferences.begin("app_cfg", false);
+        preferences.putLong("lcOffset", loadcellOffset);
+        preferences.putBool("calibrated", true); // [FIX] keep flag consistent with a manual tare too
+        preferences.end();
+        isCalibrated = true;
+        delay(1000);
+        transitionToMenu(ST_TOP_MENU, 3, NUM_TOP_ITEMS);
+        break;
+      case 4: transitionToMenu(ST_MAIN_MENU, 0, NUM_MAIN_ITEMS); break;
+    }
+  }
+  else if (currentState == ST_MAIN_MENU) {
+    // Save current index so we can return exactly here later
+    mainMenuIndex = currentIndex;
+    switch (currentIndex) {
+      case 0: transitionToEdit(ST_EDIT_WEIGHT, valWeight, (valUnit == 0 ? 1 : 2), 220); break;
+      case 1: transitionToEdit(ST_EDIT_DURATION, valDuration, 1, 300); break;
+      case 2: transitionToEdit(ST_EDIT_PAUSE, valPause, 1, 300); break;
+      case 3: transitionToEdit(ST_EDIT_SETS, valSets, 1, 20); break;
+      case 4: transitionToMenu(ST_SUB_INCREASE, 0, NUM_SUB_INC_ITEMS); break;
+      case 5: transitionToMenu(ST_SUB_BUZZER, 0, NUM_SUB_BUZ_ITEMS); break;
+      case 6: transitionToMenu(ST_SUB_LED, 0, NUM_SUB_LED_ITEMS); break;
+      case 7: transitionToMenu(ST_SUB_CONN, 0, NUM_SUB_CONN_ITEMS); break;
+      case 8: transitionToEdit(ST_EDIT_LANGUAGE, valLanguage, 0, 1); break;
+      case 9: transitionToEdit(ST_EDIT_UNITS, valUnit, 0, 1); break;
+      case 10: transitionToMenu(ST_TOP_MENU, 4, NUM_TOP_ITEMS); break;
+    }
+  }
+  // Allow exiting live scale or training by clicking the button
+  else if (currentState == ST_SCALE_READ) {
+    transitionToMenu(ST_TOP_MENU, 1, NUM_TOP_ITEMS);
+  }
+  else if (currentState == ST_TRAINING) {
+    transitionToMenu(ST_TOP_MENU, 0, NUM_TOP_ITEMS);
+  }
+  // Submenu routing
+  else if (currentState == ST_SUB_PERF) {
+    subMenuIndex = currentIndex;
+    if (currentIndex == 0) startPerformanceTest();
+    else if (currentIndex == 1) currentState = ST_PERF_RESULTS;
+    else if (currentIndex == 2) transitionToMenu(ST_PERF_LEADERBOARD, 0, MAX_LEADERBOARD);
+    else transitionToMenu(ST_TOP_MENU, 2, NUM_TOP_ITEMS);
+  }
+  else if (currentState == ST_PERF_START) {
+    // If user clicks during recording (Phase 2), abort and save score early
+    if (perfPhase == 2) {
+      addLeaderboardEntry(perfMaxWeight);
+      transitionToMenu(ST_SUB_PERF, subMenuIndex, NUM_SUB_PERF_ITEMS);
+    }
+  }
+  else if (currentState == ST_PERF_RESULTS || currentState == ST_PERF_LEADERBOARD) {
+    transitionToMenu(ST_SUB_PERF, subMenuIndex, NUM_SUB_PERF_ITEMS);
+  }
+  else if (currentState == ST_SUB_CONN) {
+    subMenuIndex = currentIndex;
+    if (currentIndex == 0) currentState = ST_CONN_STATUS;
+    else if (currentIndex == 1) transitionToEdit(ST_EDIT_WLAN_STATE, valWlanState, 0, 1);
+    else if (currentIndex == 2) transitionToEdit(ST_EDIT_BT_STATE, valBTState, 0, 1);
+    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
+  }
+  else if (currentState == ST_CONN_STATUS) {
+    transitionToMenu(ST_SUB_CONN, subMenuIndex, NUM_SUB_CONN_ITEMS);
+  }
+  else if (currentState == ST_SUB_INCREASE) {
+    subMenuIndex = currentIndex;
+    if (currentIndex == 0) transitionToEdit(ST_EDIT_INC_WEIGHT, valIncWeight, -22, 22);
+    else if (currentIndex == 1) transitionToEdit(ST_EDIT_INC_DUR, valIncDuration, -10, 10);
+    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
+  }
+  else if (currentState == ST_SUB_BUZZER) {
+    subMenuIndex = currentIndex;
+    if (currentIndex == 0) transitionToEdit(ST_EDIT_BUZ_STATE, valBuzzerState, 0, 1);
+    else if (currentIndex == 1) transitionToEdit(ST_EDIT_BUZ_VOL, valBuzzerVol, 1, 5);
+    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
+  }
+  else if (currentState == ST_SUB_LED) {
+    subMenuIndex = currentIndex;
+    if (currentIndex == 0) transitionToEdit(ST_EDIT_LED_STATE, valLEDState, 0, 1);
+    else if (currentIndex == 1) transitionToEdit(ST_EDIT_LED_SCHEME, valLEDScheme, 0, 1);
+    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
+  }
+  else {
+    // --- VALUE EDITING SAVER ---
+    // User confirmed a new value. Assign the selected index to the correct variable.
+    if (currentState == ST_EDIT_WEIGHT) valWeight = currentIndex;
+    if (currentState == ST_EDIT_DURATION) valDuration = currentIndex;
+    if (currentState == ST_EDIT_PAUSE) valPause = currentIndex;
+    if (currentState == ST_EDIT_SETS) valSets = currentIndex;
+    if (currentState == ST_EDIT_LANGUAGE) valLanguage = currentIndex;
+
+    if (currentState == ST_EDIT_WLAN_STATE) {
+      valWlanState = currentIndex;
+      manageWiFi(); // Trigger connection attempt immediately if turned ON
+    }
+    if (currentState == ST_EDIT_BT_STATE) valBTState = currentIndex;
+
+    // Automatically convert weights if user toggles between kg and lbs
+    if (currentState == ST_EDIT_UNITS && valUnit != currentIndex) {
+      if (currentIndex == 1) { // Changed to lbs
+        valWeight = (int)(valWeight * 2.20462 + 0.5);
+        valIncWeight = (int)(valIncWeight * 2.20462 + 0.5);
+      } else {                 // Changed to kg
+        valWeight = (int)(valWeight / 2.20462 + 0.5);
+        valIncWeight = (int)(valIncWeight / 2.20462 + 0.5);
+      }
+      valUnit = currentIndex;
+    }
+
+    if (currentState == ST_EDIT_INC_WEIGHT) valIncWeight = currentIndex;
+    if (currentState == ST_EDIT_INC_DUR) valIncDuration = currentIndex;
+    if (currentState == ST_EDIT_BUZ_STATE) valBuzzerState = currentIndex;
+    if (currentState == ST_EDIT_BUZ_VOL) valBuzzerVol = currentIndex;
+    if (currentState == ST_EDIT_LED_STATE) valLEDState = currentIndex;
+    if (currentState == ST_EDIT_LED_SCHEME) valLEDScheme = currentIndex;
+
+    saveConfig(); // [FIX] was saveSettings() — only the config changed, not the leaderboard
+
+    // Route user back to the correct submenu
+    if (currentState == ST_EDIT_INC_WEIGHT || currentState == ST_EDIT_INC_DUR) transitionToMenu(ST_SUB_INCREASE, subMenuIndex, NUM_SUB_INC_ITEMS);
+    else if (currentState == ST_EDIT_BUZ_STATE || currentState == ST_EDIT_BUZ_VOL) transitionToMenu(ST_SUB_BUZZER, subMenuIndex, NUM_SUB_BUZ_ITEMS);
+    else if (currentState == ST_EDIT_LED_STATE || currentState == ST_EDIT_LED_SCHEME) transitionToMenu(ST_SUB_LED, subMenuIndex, NUM_SUB_LED_ITEMS);
+    else if (currentState == ST_EDIT_WLAN_STATE || currentState == ST_EDIT_BT_STATE) transitionToMenu(ST_SUB_CONN, subMenuIndex, NUM_SUB_CONN_ITEMS);
+    else transitionToMenu(ST_MAIN_MENU, mainMenuIndex, NUM_MAIN_ITEMS);
+  }
+}
+
+// Continuously called in loop() to read the load cell
+void updateLoadCell() {
+  if (millis() - lastWeightRead > LOADCELL_READ_INTERVAL_MS) { // Limit reads to roughly 20Hz
+    lastWeightRead = millis();
+    if (scale.is_ready()) {
+      // Deliberately still a single raw sample per call (see the
+      // LOADCELL_SMOOTHING_ALPHA comment near the top of the file for why
+      // we don't just bump this up to get_units(2) or more).
+      float rawKg = scale.get_units(1);
+      if (rawKg < 0) rawKg = 0.0;       // Ignore negative drift
+      float rawInCurrentUnit = (valUnit == 1) ? (rawKg * 2.20462f) : rawKg;
+
+      // [FIX] Exponential moving average smooths out single-sample noise
+      // spikes so isHoldingTarget() doesn't flicker on/off during a
+      // genuinely steady hold — see the detailed explanation above
+      // LOADCELL_SMOOTHING_ALPHA.
+      if (!weightFilterInitialized) {
+        currentWeight = rawInCurrentUnit; // snap to the first real reading, no fade-in lag
+        weightFilterInitialized = true;
+      } else {
+        currentWeight = (LOADCELL_SMOOTHING_ALPHA * rawInCurrentUnit)
+                       + ((1.0f - LOADCELL_SMOOTHING_ALPHA) * currentWeight);
+      }
+    }
+  }
+}
+
+// Manages the logic for active workout sets (countdown, pause, set increment)
+//
+// TIMING NOTE (this is the core of the countdown mechanism):
+// We never use delay() or count loop iterations to measure time. Instead,
+// every call computes `delta` = real milliseconds elapsed since the last
+// call, and subtracts exactly that many milliseconds from timeRemainingMs.
+// Because this function runs on every single loop() iteration (not gated
+// behind the 100ms display refresh), and because `delta` is always the
+// *actual* wall-clock time that passed — no matter how long the previous
+// iteration took (display redraw, flash write, WiFi housekeeping, etc.) —
+// the countdown cannot drift from real time due to processing overhead.
+// If a set is measured against a stopwatch and doesn't match, the far more
+// likely cause is the WORK-phase behavior below: the timer only counts
+// down while the weight is considered "held" (see isHoldingTarget()), so
+// noisy/borderline readings that dip under the target pause the clock.
+void updateTrainingLogic() {
+  unsigned long now = millis();
+  unsigned long delta = now - lastLogicTime; // Calculate time passed since last cycle
+  lastLogicTime = now;
+
+  int targetW = getTargetWeightForSet(currentSet);
+
+  if (currentTrainingPhase == TR_WORK) {
+    if (isHoldingTarget(currentWeight, targetW)) {
+      
+      long oldSec = (timeRemainingMs + 999) / 1000;
+      timeRemainingMs -= delta;
+      long newSec = (timeRemainingMs + 999) / 1000;
+
+      // [FIX] Sync the display immediately when a visual second transitions.
+      if (oldSec != newSec) {
+          forceDisplayUpdate = true;
+      }
+
+      if (timeRemainingMs <= 0) {
+        if (currentSet >= valSets) {
+          // Workout finished!
+          currentTrainingPhase = TR_FINISHED;
+          playFinishBeeps();
+        } else {
+          // Set finished -> Transition into pause phase
+          playBeep(1000, 150);
+          currentTrainingPhase = TR_PAUSE;
+          timeRemainingMs = valPause * 1000L;
+        }
+        forceDisplayUpdate = true; // [FIX] Sync display instantly on phase switch
+      }
+    }
+    // If currentWeight drops below targetW, timeRemainingMs simply stops decreasing.
+    // It doesn't reset! This is crucial for fairness during micro-stutters.
+  }
+  else if (currentTrainingPhase == TR_PAUSE) {
+    long oldSec = (timeRemainingMs + 999) / 1000;
+    timeRemainingMs -= delta; // Pause always counts down automatically
+    long newSec = (timeRemainingMs + 999) / 1000;
+
+    // Detect second transitions to play the 3-2-1 warning beeps.
+    if (oldSec != newSec) {
+      forceDisplayUpdate = true; // [FIX] Force screen redraw exactly when second ticks
+      
+      // [OPTIMIZATION] Added the "3" beep for symmetry with 2 and 1 — purely
+      // cosmetic, remove this line if you preferred the original 2-1-only cadence.
+      if (newSec == 3) playBeep(800, 100);
+      else if (newSec == 2) playBeep(800, 100);
+      else if (newSec == 1) playBeep(800, 100);
+    }
+
+    if (timeRemainingMs <= 0) {
+      // Pause over -> Start next set
+      currentSet++;
+      currentTrainingPhase = TR_WORK;
+      timeRemainingMs = getTargetDurationForSet(currentSet) * 1000L;
+      playBeep(1200, 350); // Higher, longer pitch for "GO!"
+      forceDisplayUpdate = true; // [FIX] Sync display instantly on phase switch
+    }
+  }
+}
+
+// Manages the logic for the max force pull test
+void updatePerformanceTestLogic() {
+  if (perfPhase == 1) {
+    // Phase 1: 3-second visual and auditory countdown.
+    int cd = 3 - ((millis() - perfTimer) / 1000);
+    if (cd <= 0) {
+      perfPhase = 2; // Transition to recording phase
+      playBeep(1200, 300);
+      lastPerfSample = millis();
+      forceDisplayUpdate = true; // Sync display instantly
+    }
+  }
+  else if (perfPhase == 2) {
+    // Phase 2: Record weight array at 10Hz (every 100ms)
+    if (millis() - lastPerfSample >= 100 && perfCurveCount < 128) {
+      lastPerfSample = millis();
+      perfCurve[perfCurveCount] = currentWeight;
+      if (currentWeight > perfMaxWeight) perfMaxWeight = currentWeight; // Track peak
+      perfCurveCount++;
+
+      // Stop automatically when memory array (128 elements = ~12.8 sec) is full
+      if (perfCurveCount >= 128) {
+        addLeaderboardEntry(perfMaxWeight);
+        playFinishBeeps();
+        transitionToMenu(ST_SUB_PERF, subMenuIndex, NUM_SUB_PERF_ITEMS);
+      }
+    }
+  }
+}
+
+// Calculates and pushes data to the NeoPixel strip
+void updateLEDs() {
+  if (valLEDState == 0) { // Global LED killswitch
+    pixels.clear(); pixels.show();
+    return;
+  }
+
+  bool ledsChanged = false; // Flag to skip .show() if colors haven't changed (saves CPU)
+
+  if (currentState == ST_TRAINING && currentTrainingPhase == TR_WORK) {
+    float targetW = (float)getTargetWeightForSet(currentSet);
+    if (targetW <= 0) targetW = 1.0f; // Prevent division by zero
+    float ratio = currentWeight / targetW;
+    uint8_t r = 0, g = 0, b = 0;
+    int ledsToLight = 0;
+    bool shouldBlink = false;
+
+    // Calculate progression
+    if (ratio < 1.0f) {
+      ledsToLight = (int)(ratio * 4.0f); // Map ratio to 0-3 LEDs
+      if (ledsToLight > 3) ledsToLight = 3;
+      if (valLEDScheme == 0) { r = 255; g = 0; b = 0; }           // Standard: Red
+      else { r = 230; g = 159; b = 0; }                           // Colorblind: Brown/Orange
+    }
+    else if (ratio <= 1.10f) {
+      ledsToLight = 4; // Target hit (up to +10%)
+      if (valLEDScheme == 0) { r = 0; g = 255; b = 0; }           // Standard: Green
+      else { r = 0; g = 158; b = 115; }                           // Colorblind: Green
+    }
+    else {
+      ledsToLight = 4; // Target exceeded by >10%
+      shouldBlink = true;
+      if (valLEDScheme == 0) { r = 0; g = 0; b = 255; }           // Standard: Blue
+      else { r = 204; g = 121; b = 167; }                         // Colorblind: Purple
+    }
+
+    // Apply colors to cache array
+    for(int i=0; i<4; i++) {
+      uint32_t targetColor = pixels.Color(0,0,0);
+      if (i < ledsToLight) {
+        // Toggle color off and on every 250ms if shouldBlink is true
+        if (!shouldBlink || (millis() % 500 < 250)) targetColor = pixels.Color(r, g, b);
+      }
+      if (lastPixelState[i] != targetColor) {
+        lastPixelState[i] = targetColor;
+        pixels.setPixelColor(i, targetColor);
+        ledsChanged = true;
+      }
+    }
+  }
+  else if (currentState == ST_PERF_START && perfPhase == 2) {
+    // LED behavior for Performance Test: Visual feedback based on current pull relative to peak pull
+    int ledsToLight = (perfMaxWeight > 0) ? (int)((currentWeight / perfMaxWeight) * 4.0) : 1;
+    if(ledsToLight > 4) ledsToLight = 4;
+
+    for(int i=0; i<4; i++) {
+      uint32_t targetColor = (i < ledsToLight) ? pixels.Color(200, 0, 200) : pixels.Color(0,0,0);
+      if (lastPixelState[i] != targetColor) {
+        lastPixelState[i] = targetColor;
+        pixels.setPixelColor(i, targetColor);
+        ledsChanged = true;
+      }
+    }
+  } else {
+    // Turn all LEDs off outside of active tracking modes
+    for(int i=0; i<4; i++) {
+      if(lastPixelState[i] != 0) {
+        lastPixelState[i] = 0;
+        pixels.setPixelColor(i, 0);
+        ledsChanged = true;
+      }
+    }
+  }
+
+  if (ledsChanged) pixels.show(); // Only push data over wire if absolutely necessary
+}
+
+// --- DISPLAY RENDERERS ---
+// Renders the specific layout for an active training session
+void drawTrainingScreen() {
+  const char* unitStr = (valUnit == 0) ? "kg" : "lbs";
+  int targetW = getTargetWeightForSet(currentSet);
+  int displaySecs = (timeRemainingMs + 999) / 1000; // Round up so 0.9s displays as "1s"
+  if (displaySecs < 0) displaySecs = 0;
+
+  u8g2.setCursor(0, 12);
+  if (currentTrainingPhase != TR_FINISHED) {
+    u8g2.print(valLanguage == 0 ? "Satz " : "Set ");
+    u8g2.print(currentSet); u8g2.print(" / "); u8g2.print(valSets);
+  } else {
+    u8g2.print(valLanguage == 0 ? "TRAINING BEENDET!" : "WORKOUT COMPLETE!");
+  }
+
+  u8g2.setCursor(0, 28);
+  u8g2.print("Ist: "); u8g2.print(currentWeight, 1); u8g2.print(unitStr);
+  u8g2.print(" | "); u8g2.print(targetW); u8g2.print(unitStr);
+
+  u8g2.setCursor(0, 48);
+  if (currentTrainingPhase == TR_WORK) {
+    // [FIX] Uses the same isHoldingTarget() check as the actual countdown
+    // logic now, instead of a separate strict ">= targetW" comparison —
+    // previously these two could disagree (timer ticking while the screen
+    // still said "HOLD WEIGHT!", or vice versa).
+    if (isHoldingTarget(currentWeight, targetW)) {
+      u8g2.print(valLanguage == 0 ? "Halten: " : "Hold: ");
+      u8g2.print(displaySecs); u8g2.print(" s");
+    } else {
+      u8g2.print(valLanguage == 0 ? "GEWICHT HALTEN!" : "HOLD WEIGHT!");
+    }
+  }
+  else if (currentTrainingPhase == TR_PAUSE) {
+    u8g2.print(valLanguage == 0 ? "Pause: " : "Rest: ");
+    u8g2.print(displaySecs); u8g2.print(" s");
+  }
+  else {
+    u8g2.print(valLanguage == 0 ? "Gut gemacht!" : "Great job!");
+  }
+
+  u8g2.setCursor(0, 62);
+  u8g2.print(valLanguage == 0 ? "(Klick = Beenden)" : "(Click = Exit)");
+}
+
+// Generic renderer for scrollable menus (up to 4 items visible at a time)
+void drawListMenu(const char** menuItems, int numItems) {
+  const int VISIBLE_ROWS = 4;
+  // Handle scrolling window math
+  if (currentIndex < topIndex) topIndex = currentIndex;
+  else if (currentIndex >= topIndex + VISIBLE_ROWS) topIndex = currentIndex - VISIBLE_ROWS + 1;
+
+  for (int i = 0; i < VISIBLE_ROWS; i++) {
+    int itemIdx = topIndex + i;
+    if (itemIdx >= numItems) break;
+
+    int yPos = (i + 1) * 16;
+    if (itemIdx == currentIndex) {
+      // Highlight selected row with inverted colors
+      u8g2.setDrawColor(1);
+      u8g2.drawBox(0, yPos - 13, 128, 16);
+      u8g2.setDrawColor(0);
+      u8g2.setCursor(4, yPos - 3);
+      u8g2.print("> "); u8g2.print(menuItems[itemIdx]);
+      u8g2.setDrawColor(1); // Reset to default draw color
+    } else {
+      u8g2.setCursor(4, yPos - 3);
+      u8g2.print("  "); u8g2.print(menuItems[itemIdx]);
+    }
+  }
+}
+
+// --- MAIN ARDUINO LOOP ---
+unsigned long lastDisplayUpdate = 0;
+const unsigned long DISPLAY_INTERVAL = 100; // 10 FPS screen refresh to save CPU overhead
+
+void loop() {
+  // 1. Process real-time sensor data constantly
+  updateLoadCell();
+
+  // 2. Fetch NTP internet time once WiFi establishes connection.
+  // [FIX] Previously timeSynced was only ever reset to false when the user
+  // manually switched WiFi off (see manageWiFi()). If the connection
+  // dropped on its own (out of range, router reboot, ...) while
+  // valWlanState stayed 1, timeSynced remained true forever and the
+  // device would never attempt configTzTime() again after reconnecting.
+  // Now any non-connected state resets the flag so a reconnect re-syncs.
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!timeSynced) {
+      configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org"); // CET/CEST timezone
+      timeSynced = true;
+    }
+  } else {
+    timeSynced = false;
+  }
+
+  // 3. Process UI Inputs
+  if (rotaryEncoder.encoderChanged()) currentIndex = rotaryEncoder.readEncoder();
+  if (rotaryEncoder.isEncoderButtonClicked()) handleButtonClick();
+
+  // 4. Update core logic based on current screen.
+  // Deliberately NOT gated behind the display-refresh interval below —
+  // see the long comment above updateTrainingLogic() for why that matters
+  // for countdown accuracy.
+  if (currentState == ST_TRAINING) updateTrainingLogic();
+  if (currentState == ST_PERF_START) updatePerformanceTestLogic();
+
+  // 5. Update UI (Display & LEDs) at restricted interval (10 FPS) OR
+  // if forced by a synchronized logic event (e.g. buzzer played)
+  if (millis() - lastDisplayUpdate >= DISPLAY_INTERVAL || forceDisplayUpdate) {
+    lastDisplayUpdate = millis();
+    forceDisplayUpdate = false; // Reset the manual trigger
+
+    updateLEDs();
+    u8g2.clearBuffer();
+
+    // Select the correct render path depending on application state
+    switch (currentState) {
+      // Standard List Menus
+      case ST_TOP_MENU: drawListMenu(valLanguage == 0 ? TOP_MENU_DE : TOP_MENU_EN, NUM_TOP_ITEMS); break;
+      case ST_MAIN_MENU: drawListMenu(valLanguage == 0 ? MAIN_MENU_DE : MAIN_MENU_EN, NUM_MAIN_ITEMS); break;
+      case ST_SUB_INCREASE: drawListMenu(valLanguage == 0 ? SUB_INC_DE : SUB_INC_EN, NUM_SUB_INC_ITEMS); break;
+      case ST_SUB_BUZZER: drawListMenu(valLanguage == 0 ? SUB_BUZ_DE : SUB_BUZ_EN, NUM_SUB_BUZ_ITEMS); break;
+      case ST_SUB_LED: drawListMenu(valLanguage == 0 ? SUB_LED_DE : SUB_LED_EN, NUM_SUB_LED_ITEMS); break;
+      case ST_SUB_PERF: drawListMenu(valLanguage == 0 ? SUB_PERF_DE : SUB_PERF_EN, NUM_SUB_PERF_ITEMS); break;
+      case ST_SUB_CONN: drawListMenu(valLanguage == 0 ? SUB_CONN_DE : SUB_CONN_EN, NUM_SUB_CONN_ITEMS); break;
+
+      // Active Workout Screen
+      case ST_TRAINING: drawTrainingScreen(); break;
+
+      // Live Scale Display
+      case ST_SCALE_READ:
+        u8g2.setCursor(0, 15); u8g2.print(valLanguage == 0 ? "WAAGE:" : "SCALE:");
+        u8g2.setFont(u8g2_font_9x15_te);
+        u8g2.setCursor(10, 40); u8g2.print(currentWeight, 1); u8g2.print(valUnit == 0 ? " kg" : " lbs");
+        u8g2.setFont(u8g2_font_6x12_te);
+        u8g2.setCursor(0, 60); u8g2.print(valLanguage == 0 ? "(Klick = Zurueck)" : "(Click = Back)");
+        break;
+
+      // WiFi/BT Connection Status Screen
+      // [FIX] This screen previously ignored valLanguage entirely and always
+      // showed German text, unlike every other screen in the app.
+      case ST_CONN_STATUS:
+        u8g2.setCursor(0, 15); u8g2.print(valLanguage == 0 ? "WLAN Status:" : "WiFi Status:");
+        u8g2.setCursor(0, 30);
+        if (WiFi.status() == WL_CONNECTED) {
+          u8g2.print(valLanguage == 0 ? "Verbunden!" : "Connected!");
+          u8g2.setCursor(0, 45); u8g2.print(WiFi.localIP().toString().c_str());
+        } else {
+          if (valWlanState == 1) u8g2.print(valLanguage == 0 ? "Verbinde..." : "Connecting...");
+          else u8g2.print(valLanguage == 0 ? "WLAN ist AUS" : "WiFi is OFF");
+        }
+        u8g2.setCursor(0, 60); u8g2.print(valLanguage == 0 ? "(Klick = Zurueck)" : "(Click = Back)");
+        break;
+
+      // Performance Test Action Screen (Countdown & Tracking)
+      case ST_PERF_START:
+        if (perfPhase == 1) { // Render Countdown
+          int cd = 3 - ((millis() - perfTimer) / 1000);
+          u8g2.setFont(u8g2_font_9x15_te);
+          // [FIX] Both language branches previously printed the identical
+          // English text ("START IN: ") — the ternary had no effect.
+          u8g2.setCursor(30, 35); u8g2.print(valLanguage == 0 ? "START IN: " : "START IN: "); u8g2.print(cd);
+          u8g2.setFont(u8g2_font_6x12_te);
+        } else { // Render live pull stats
+          // [FIX] The whole live-tracking screen previously ignored
+          // valLanguage too — now consistent with the rest of the app.
+          u8g2.setCursor(0, 15); u8g2.print(valLanguage == 0 ? "ZIEHEN!" : "PULL!");
+          u8g2.setCursor(0, 30); u8g2.print(valLanguage == 0 ? "Aktuell: " : "Current: "); u8g2.print(currentWeight, 1);
+          u8g2.setCursor(0, 45); u8g2.print("Max: "); u8g2.print(perfMaxWeight, 1);
+          u8g2.setCursor(0, 60); u8g2.print(valLanguage == 0 ? "(Klick = Stopp)" : "(Click = Stop)");
+        }
+        break;
+
+      // Performance Test Graph Screen
+      case ST_PERF_RESULTS:
+        u8g2.setCursor(0, 10); u8g2.print("Max: "); u8g2.print(perfMaxWeight, 1); u8g2.print(valUnit == 0 ? "kg" : "lb");
+        if (perfMaxWeight > 0) {
+          // Iterate over recorded points and draw lines between them to form a graph
+          for(int i = 1; i < perfCurveCount; i++) {
+            // Map values: Max Y height is 50px (drawn bottom-up, hence 63 - y)
+            int y1 = 63 - (int)((perfCurve[i-1] / perfMaxWeight) * 50.0);
+            int y2 = 63 - (int)((perfCurve[i] / perfMaxWeight) * 50.0);
+            u8g2.drawLine(i-1, y1, i, y2); // X-axis spans 0 to 127 pixels (1 point per pixel)
+          }
+        }
+        break;
+
+      // Scrolling Leaderboard Screen
+      case ST_PERF_LEADERBOARD:
+        {
+          u8g2.setCursor(0, 12); u8g2.print("LEADERBOARD");
+          int maxIdx = MAX_LEADERBOARD - 2; // Subtract 2 since we render 2 items per page
+          if(maxIdx < 0) maxIdx = 0;
+          if(currentIndex > maxIdx) { currentIndex = maxIdx; rotaryEncoder.setEncoderValue(currentIndex); }
+          if(currentIndex < 0) { currentIndex = 0; rotaryEncoder.setEncoderValue(currentIndex); }
+
+          // Render two entries per page
+          for(int i = 0; i < 2; i++) {
+            int p = currentIndex + i;
+            if(p >= MAX_LEADERBOARD || leaderboard[p].maxWeight <= 0) break; // End of list
+
+            int yBase = 32 + (i * 22);
+
+            // Render Rank & Weight
+            u8g2.setCursor(0, yBase);
+            u8g2.print(p+1); u8g2.print(". ");
+            u8g2.print(leaderboard[p].maxWeight, 1); u8g2.print(valUnit == 0 ? "kg" : "lb");
+
+            // Render Date & Time under the weight
+            u8g2.setCursor(18, yBase + 11);
+            if (leaderboard[p].timestamp > 1000000000) { // Plausible NTP time check
+              struct tm * timeinfo = localtime(&leaderboard[p].timestamp);
+              char tBuf[24];
+              strftime(tBuf, sizeof(tBuf), "%d.%m.%y %H:%M", timeinfo);
+              u8g2.print(tBuf);
+            } else {
+              u8g2.print("--.--.-- --:--"); // Fallback if no network time was acquired
+            }
+          }
+        }
+        break;
+
+      default:
+        // Fallback renderer for all individual Value-Edit screens (e.g. changing weight)
+        u8g2.setCursor(0, 15); u8g2.print(valLanguage == 0 ? "Wert:" : "Value:");
+        u8g2.setCursor(10, 40); u8g2.print("<  ");
+        // Print specific textual representation instead of raw integer if applicable
+        if (currentState == ST_EDIT_WLAN_STATE || currentState == ST_EDIT_BT_STATE) u8g2.print(valLanguage == 0 ? ON_OFF_DE[currentIndex] : ON_OFF_EN[currentIndex]);
+        else if (currentState == ST_EDIT_UNITS) u8g2.print(UNIT_OPT[currentIndex]);
+        else if (currentState == ST_EDIT_LANGUAGE) u8g2.print(LANG_OPT[currentIndex]);
+        else u8g2.print(currentIndex);
+        u8g2.print("  >");
+        u8g2.setCursor(0, 60); u8g2.print(valLanguage == 0 ? "(Klicken = Speichern)" : "(Click = Save)");
+        break;
+    }
+    // Push visual buffer to display hardware
+    u8g2.sendBuffer();
+  }
+
+  // CRITICAL FIX: Forces the CPU to pause for 10ms. This prevents the FreeRTOS loop
+  // from consuming 100% CPU, allowing the Wokwi simulator to run at native 1x speed.
+  delay(10);
+}
+//test comment

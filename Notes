@@ -1,0 +1,17 @@
+Uhrzeit und Datum über Wlan bei Leaderboard
+Problem mit Flackern beim Menü => fixed erstmal!?
+Belastung der Wägezelle ist nicht korrekt. Neukalibrieren ist notwendig
+reduziere untermenüs und stelle die Werte direkt nach dem eintrag aus (bei klick, wechsle zu dem wert und stelle ihn ein, erneuter klick geht zurück zum menü. Alles ohne in ein neues untermenu zu wechseln)
+Open source BLE bib verwenden. Das Projekt soll irendwann kommerziell genutzt werden, da muss alles passen mit den lizenzen
+füge eine Einstellung hinzu für die art des timings während des trainings. Timer soll laufen egal ob belastet wird oder timer soll erst laufen wenn zielgewicht (-10%) erreicht sind
+Einstellungen in App und esp32 sollen gesync sein. Vorrang hat esp32
+Zieltoleranz für esp32 einbauen 
+passe farben in app und led an
+buzzer geht noch nicht, inkl. Lautstärke
+entferne rohdatenmessung
+ändere limit für die steigerung je satz. auf 30 kg und 30 sekunden
+--------------------------bis hierhin erledigt
+
+zeige in der app klar an welcher tab ausgewählt ist. das ist nicht ofensichtlich aktuell
+größe reduzieren um ota updates zu ermöglichen. alternativ könnte auch ein aderes esp32 board genutzt werden. Wlan wird nicht wirklich benötigt außer für das Datum und die Uhrzeit, evtl. kann man das weglassen
+Die weiteren Lizenzprüfungen für den späteren Vertrieb sind in LIZENZEN.md dokumentiert. Eine vollständige kommerzielle Freigabe steht noch aus.
