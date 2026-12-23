@@ -161,6 +161,19 @@
  C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/esp_hw_support/include/soc/esp32/spiram.h \
  C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/cores/esp32/io_pin_remap.h \
  C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/cores/esp32/Arduino.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/app_update/include/esp_ota_ops.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/bootloader_support/include/esp_image_format.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/bootloader_support/include/esp_flash_partitions.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/bootloader_support/include/esp_app_format.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/mbedtls/mbedtls/include/mbedtls/sha256.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/mbedtls/port/include/mbedtls/esp_config.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/mbedtls/mbedtls/include/mbedtls/config.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/mbedtls/mbedtls/include/mbedtls/check_config.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/mbedtls/port/include/esp_mem.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/mbedtls/port/include/sha256_alt.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/hal/include/hal/sha_types.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/esp_rom/include/esp32c3/rom/sha.h \
+ C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32c3/include/esp_rom/include/esp32c3/rom/ets_sys.h \
  .pio/libdeps/dfrobot_beetle_esp32c3/U8g2/src/U8g2lib.h \
  C:/Users/Chris/.platformio/packages/framework-arduinoespressif32/cores/esp32/Print.h \
  .pio/libdeps/dfrobot_beetle_esp32c3/U8g2/src/U8x8lib.h \

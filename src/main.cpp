@@ -41,6 +41,11 @@
  */
 
 #include <Arduino.h>
+#include <esp_ota_ops.h>
+#ifndef LW_VERSION
+#define LW_VERSION "0.8.1"
+#endif
+#include <mbedtls/sha256.h>
 #include <cstring>
 #include <U8g2lib.h>
 #include <Wire.h>
@@ -533,10 +538,12 @@ void respond(Result result) {
 }
 } // namespace Sync
 
+namespace Ota { void setupService(NimBLEService*); bool tick(); }
 void manageBLE() {
   if (valBTState && !bleRunning) {
     if (!bleServer) {
       NimBLEDevice::init("GripTrainer");
+      NimBLEDevice::setMTU(247);
       bleServer = NimBLEDevice::createServer();
       auto* service = bleServer->createService("7e570001-5a10-4a80-9000-000000000001");
       bleLive = service->createCharacteristic("7e570002-5a10-4a80-9000-000000000001", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
@@ -549,6 +556,7 @@ void manageBLE() {
         curveChars[i]=service->createCharacteristic(uuid,NIMBLE_PROPERTY::READ);
       }
       Sync::setupService(service);
+      Ota::setupService(service);
       service->start();
       NimBLEDevice::getAdvertising()->addServiceUUID(service->getUUID());
       NimBLEDevice::getAdvertising()->setScanResponse(true);
@@ -1508,6 +1516,89 @@ bool tick() {
 }
 } // namespace Sync
 
+
+namespace Ota {
+// Protocol 1: begin [1,size LE32,SHA256], data [2,offset LE32,bytes], end [3], abort [4].
+// Status [1,state,offset LE32]; 0 idle, 1 confirm, 2 receiving, 3 verified, 4 rejected, 5 failed.
+struct Packet { uint16_t len; uint8_t bytes[244]; };
+QueueHandle_t queue=nullptr;
+NimBLECharacteristic* status=nullptr;
+uint8_t state=0; uint32_t total=0, offset=0, touched=0;
+uint8_t expected[32]; bool accept=false, opened=false, hashOpen=false;
+esp_ota_handle_t handle=0; const esp_partition_t* target=nullptr;
+mbedtls_sha256_context hash;
+class Receiver : public NimBLECharacteristicCallbacks {
+ void onWrite(NimBLECharacteristic* c) override {
+   auto v=c->getValue(); if(!queue || v.size()==0 || v.size()>244) return;
+   Packet p={}; p.len=v.size(); memcpy(p.bytes,v.data(),p.len); xQueueSend(queue,&p,0);
+ }
+};
+void publish(uint8_t next) { state=next; uint8_t b[6]={1,state}; memcpy(b+2,&offset,4); status->setValue(b,6); }
+void setupService(NimBLEService* service) {
+ queue=xQueueCreate(1,sizeof(Packet));
+ auto version=service->createCharacteristic("7e570008-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
+ version->setValue(std::string(LW_VERSION));
+ auto cmd=service->createCharacteristic("7e570009-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::WRITE);
+ status=service->createCharacteristic("7e57000a-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
+ static Receiver receiver; cmd->setCallbacks(&receiver); publish(0);
+}
+void stop(uint8_t result) {
+ if(opened) esp_ota_abort(handle);
+ opened=false;
+ if(hashOpen) mbedtls_sha256_free(&hash);
+ hashOpen=false;
+ if(Sync::inbox) xQueueReset(Sync::inbox);
+ publish(result); lastEncoderRaw=Dial::readEncoder(); forceDisplayUpdate=true;
+}
+void draw() {
+ u8g2.clearBuffer(); u8g2.setFont(u8g2_font_6x12_te); heading("Firmwareupdate");
+ if(state==1) { centered("Update erlauben?",45); centered(accept?"> JA / YES":" > NEIN / NO",75); footer("Drehen + Klick"); }
+ else { centered(state==3?"Neustart...":"Nicht ausschalten!",48); centered(String(total?offset*100/total:0)+" %",78); }
+ u8g2.sendBuffer();
+}
+bool tick() {
+ if(!queue) return false;
+ bool linked=bleRunning && bleServer && bleServer->getConnectedCount()==1;
+ Packet p; bool got=xQueueReceive(queue,&p,0)==pdTRUE;
+ if(state==3) { if(millis()-touched>1800) ESP.restart(); return true; }
+ if(state==1 || state==2) {
+   if(!linked || millis()-touched>30000 || (got && p.bytes[0]==4)) { stop(4); return true; }
+ }
+ if(state==1) {
+   long raw=Dial::readEncoder(); if(raw!=lastEncoderRaw){lastEncoderRaw=raw;accept=!accept;draw();}
+   if(Dial::isEncoderButtonClicked()) {
+     if(!accept){stop(4);return true;}
+     if(esp_ota_begin(target,total,&handle)!=ESP_OK){stop(5);return true;}
+     opened=true; mbedtls_sha256_init(&hash); hashOpen=true;
+     if(mbedtls_sha256_starts_ret(&hash,0)!=0){stop(5);return true;}
+     touched=millis(); publish(2); draw();
+   } return true;
+ }
+ if(state==2) {
+   if(!got) return true;
+   if(p.bytes[0]==2 && p.len>5) {
+     uint32_t pos; memcpy(&pos,p.bytes+1,4); uint32_t n=p.len-5;
+     if(pos!=offset || n>total-offset || (offset==0 && (n<24 || p.bytes[5]!=0xe9 || p.bytes[17]!=5 || p.bytes[18]!=0))) {stop(5);return true;}
+     if(esp_ota_write(handle,p.bytes+5,n)!=ESP_OK || mbedtls_sha256_update_ret(&hash,p.bytes+5,n)!=0){stop(5);return true;}
+     offset+=n; touched=millis(); publish(2); static uint32_t lastDraw=0; if(millis()-lastDraw>250){lastDraw=millis();draw();} return true;
+   }
+   if(p.bytes[0]==3 && p.len==1 && offset==total) {
+     uint8_t actual[32]; if(mbedtls_sha256_finish_ret(&hash,actual)!=0 || memcmp(actual,expected,32)){stop(5);return true;}
+     mbedtls_sha256_free(&hash); hashOpen=false;
+     esp_err_t result=esp_ota_end(handle); opened=false;
+     if(result!=ESP_OK || esp_ota_set_boot_partition(target)!=ESP_OK){stop(5);return true;}
+     touched=millis(); publish(3); draw(); return true;
+   }
+   stop(5); return true;
+ }
+ if(!got || !linked || p.bytes[0]!=1 || p.len!=37) return false;
+ offset=0; memcpy(&total,p.bytes+1,4); memcpy(expected,p.bytes+5,32);
+ target=esp_ota_get_next_update_partition(nullptr);
+ if(Sync::showing || editingValue || (currentState!=ST_TOP_MENU && currentState!=ST_MAIN_MENU) || !target || total<24 || total>target->size){publish(5);return false;}
+ accept=false; touched=millis(); lastEncoderRaw=Dial::readEncoder(); publish(1); draw(); return true;
+}
+}
+
 void loop() {
   // 1. Process real-time sensor data constantly
   if (currentState != ST_CAL && isCalibrated) updateLoadCell();
@@ -1522,6 +1613,7 @@ void loop() {
     if (timeSynced) resolveTimes();
   }
   updateBLE();
+  if (Ota::tick()) { delay(1); return; }
   if (Sync::tick()) { delay(1); return; }
   if (currentState == ST_CAL) {
     Cal::tick();
@@ -1614,6 +1706,7 @@ void loop() {
       // showed German text, unlike every other screen in the app.
       case ST_CONN_STATUS:
         heading("Clock / BLE");
+        centered(String("FW ")+LW_VERSION, 35);
         centered(timeSynced ? clockText("%H:%M:%S") : String("Sync via App"), 55);
         if(timeSynced) centered(clockText("%d.%m.%Y"), 75);
         footer(valLanguage == 0 ? "Klick = Zurueck" : "Click = Back");
