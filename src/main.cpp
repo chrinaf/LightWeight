@@ -43,7 +43,7 @@
 #include <Arduino.h>
 #include <esp_ota_ops.h>
 #ifndef LW_VERSION
-#define LW_VERSION "0.8.1"
+#define LW_VERSION "0.10.0"
 #endif
 #include <mbedtls/sha256.h>
 #include <cstring>
@@ -576,7 +576,14 @@ void updateBLE() {
   bool connected = bleServer->getConnectedCount() > 0;
   if (wasConnected && !connected) NimBLEDevice::startAdvertising();
   wasConnected = connected;
-  if (millis() - lastBleUpdate < 100) return;
+  static uint32_t sentFresh=0;
+  static bool sentSample=false;
+  const bool fast=currentState==ST_SCALE_READ || currentState==ST_PERF_START;
+  const uint32_t since=uint32_t(millis()-lastBleUpdate);
+  if (since < (fast ? 50u : 100u)) return;
+  const bool fresh=sensorFresh() && (!fast || !sentSample || sentFresh!=lastFresh);
+  if (fast && !fresh && since<250) return;
+  if (fresh) { sentFresh=lastFresh; sentSample=true; }
   lastBleUpdate = millis();
   // ESP32-C3 is little-endian; fixed layout, no padding.
   uint8_t packet[20] = {};
@@ -585,7 +592,7 @@ void updateBLE() {
   float kg = valUnit ? currentWeight / 2.20462f : currentWeight;
   uint32_t ms = millis(), remaining = timeRemainingMs > 0 ? timeRemainingMs : 0;
   memcpy(packet+4, &kg, 4); memcpy(packet+8, &ms, 4); memcpy(packet+12, &remaining, 4);
-  packet[16] = valSets; packet[17] = perfPhase; packet[18] = sensorFresh(); packet[19] = valUnit;
+  packet[16] = valSets; packet[17] = perfPhase; packet[18] = fresh; packet[19] = valUnit;
   bleLive->setValue(packet, sizeof(packet));
   if (connected) bleLive->notify();
   int16_t cfg[] = { (int16_t)valWeight, (int16_t)valDuration, (int16_t)valPause, (int16_t)valSets, (int16_t)valIncWeight, (int16_t)valIncDuration, (int16_t)valUnit, (int16_t)valBuzzerState, (int16_t)valLEDState, (int16_t)valLanguage };
@@ -863,7 +870,8 @@ void handleButtonClick() {
 
 // Continuously called in loop() to read the load cell
 void updateLoadCell() {
-  if (millis() - lastWeightRead > LOADCELL_READ_INTERVAL_MS) { // Limit reads to roughly 20Hz
+  const bool fast=currentState==ST_SCALE_READ || currentState==ST_PERF_START;
+  if (millis() - lastWeightRead >= (fast ? 4u : LOADCELL_READ_INTERVAL_MS+1u)) {
     lastWeightRead = millis();
     if (scale.is_ready()) {
       // Deliberately still a single raw sample per call (see the
@@ -871,6 +879,7 @@ void updateLoadCell() {
       // we don't just bump this up to get_units(2) or more).
       float rawKg = scale.get_units(1);
       if(!std::isfinite(rawKg)) { weightFilterInitialized=false; return; }
+      const uint32_t dt=uint32_t(millis()-lastFresh);
       lastFresh=millis();
       if (rawKg < 0) rawKg = 0.0;       // Ignore negative drift
       float rawInCurrentUnit = (valUnit == 1) ? (rawKg * 2.20462f) : rawKg;
@@ -883,8 +892,10 @@ void updateLoadCell() {
         currentWeight = rawInCurrentUnit; // snap to the first real reading, no fade-in lag
         weightFilterInitialized = true;
       } else {
-        currentWeight = (LOADCELL_SMOOTHING_ALPHA * rawInCurrentUnit)
-                       + ((1.0f - LOADCELL_SMOOTHING_ALPHA) * currentWeight);
+        // Preserve the filter time constant across 10 and 80 SPS sensors.
+        const float alpha=fast ? 1.0f-powf(1.0f-LOADCELL_SMOOTHING_ALPHA,dt/100.0f)
+                              : LOADCELL_SMOOTHING_ALPHA;
+        currentWeight += alpha*(rawInCurrentUnit-currentWeight);
       }
     }
   }
@@ -1438,7 +1449,45 @@ void tick() {
 } // namespace Cal
 
 namespace Sync {
+int deleting=-1;
+Request deletion;
+bool matchesScore(const Request& r) {
+  const int i=r.bytes[2];
+  if(i>=MAX_LEADERBOARD || !(leaderboard[i].maxWeight>0)) return false;
+  const uint32_t stamp=leaderboard[i].timestamp>=1704067200 ? uint32_t(leaderboard[i].timestamp):0;
+  return !memcmp(r.bytes+3,&leaderboard[i].maxWeight,4) && !memcmp(r.bytes+7,&stamp,4);
+}
+bool removeScore(int i) {
+  // Stage a complete replacement. Keep live RAM intact if writing NVS fails.
+  for(int j=0;j<MAX_LEADERBOARD-1;++j){
+    const int src=j+(j>=i);
+    archive.entries[j]=leaderboard[src];
+    archive.curves[j]=curves[src];
+  }
+  archive.entries[MAX_LEADERBOARD-1]=LbEntry{};
+  archive.curves[MAX_LEADERBOARD-1]=SavedCurve{};
+  if(!preferences.begin("app_cfg",false))return false;
+  const bool ok=preferences.putBytes("scoresV7",&archive,sizeof(archive))==sizeof(archive);
+  preferences.end();
+  if(!ok)return false;
+  memcpy(leaderboard,archive.entries,sizeof(leaderboard));
+  memcpy(curves,archive.curves,sizeof(curves));
+  for(int j=i;j<MAX_LEADERBOARD-1;++j) pendingUs[j]=pendingUs[j+1];
+  pendingUs[MAX_LEADERBOARD-1]=0;
+  scoresDirty=true;
+  return true;
+}
 void preview() {
+  if(deleting>=0){
+    u8g2.clearBuffer();
+    heading(valLanguage?"DELETE SCORE?":"WERT LOESCHEN?");
+    centered(String("#")+int(deleting+1),35);
+    centered(String(leaderboard[deleting].maxWeight*(valUnit?2.20462f:1.0f),1)+(valUnit?" lb":" kg"),58);
+    centered(valLanguage?"Incl. curve":"Mit Kurve",83);
+    footer(accept?(valLanguage?"Click: Delete":"Klick: Loeschen"):(valLanguage?"Click: Cancel":"Klick: Abbruch"));
+    flushDisplayChanges();
+    return;
+  }
   u8g2.clearBuffer();
   heading(valLanguage ? "APP / NEW PLAN" : "APP / NEUER PLAN");
   int f=proposed.flags;
@@ -1456,6 +1505,7 @@ void preview() {
 
 void finish(Result result) {
   respond(result);
+  deleting=-1;
   showing=false;
   lastEncoderRaw=Dial::readEncoder();
   forceDisplayUpdate=true;
@@ -1478,10 +1528,15 @@ bool tick() {
     if (currentState!=ST_TOP_MENU && currentState!=ST_MAIN_MENU) {
       respond(BUSY); return false;
     }
+    if(r.bytes[0]==4){
+      if(!matchesScore(r)){respond(STALE);return false;}
+      deleting=r.bytes[2];deletion=r;
+    }else{
     memcpy(&base,r.bytes+2,4);
     memcpy(&proposed,r.bytes+6,sizeof(proposed));
     if (r.bytes[0]!=2 || !validPlan(proposed)) { respond(INVALID); return false; }
     if (base!=planTag(currentPlan())) { respond(STALE); return false; }
+    }
     showing=true;
     accept=false;
     since=millis();
@@ -1499,6 +1554,13 @@ bool tick() {
   }
   if (!Dial::isEncoderButtonClicked()) return true;
   if (!accept) { finish(REJECTED); return true; }
+  if(deleting>=0){
+    if(!matchesScore(deletion)){finish(STALE);return true;}
+    if(!removeScore(deleting)){finish(STORAGE);return true;}
+    lastBleUpdate=millis()-100;
+    updateBLE();
+    finish(SAVED);return true;
+  }
   if (base!=planTag(currentPlan())) { finish(STALE); return true; }
   if (!preferences.begin("app_cfg",false)) { finish(STORAGE); return true; }
   bool ok=preferences.putBytes("planV2",&proposed,sizeof(proposed))==sizeof(proposed);
@@ -1537,7 +1599,10 @@ void publish(uint8_t next) { state=next; uint8_t b[6]={1,state}; memcpy(b+2,&off
 void setupService(NimBLEService* service) {
  queue=xQueueCreate(1,sizeof(Packet));
  auto version=service->createCharacteristic("7e570008-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
- version->setValue(std::string(LW_VERSION));
+ // Retain a board/version identifier in the application image for release validation.
+ static const char identity[]="LIGHTWEIGHT_BEETLE_C3:" LW_VERSION;
+ Serial.println(identity);
+ version->setValue(std::string(identity+sizeof("LIGHTWEIGHT_BEETLE_C3:")-1));
  auto cmd=service->createCharacteristic("7e570009-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::WRITE);
  status=service->createCharacteristic("7e57000a-5a10-4a80-9000-000000000001",NIMBLE_PROPERTY::READ);
  static Receiver receiver; cmd->setCallbacks(&receiver); publish(0);

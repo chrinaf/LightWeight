@@ -1,0 +1,31 @@
+name: LightWeight Beetle OTA
+on:
+  push:
+    paths:
+      - firmware/firmware.bin
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: beetle-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate board, version and partition
+        run: python3 firmware/validate.py
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(python3 firmware/validate.py)"
+          gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/tags"
+          python3 firmware/validate.py "$RUNNER_TEMP/tags"
+          cp firmware/firmware.bin "$RUNNER_TEMP/LightWeight-Beetle-ESP32C3.bin"
+          gh release create "$tag" "$RUNNER_TEMP/LightWeight-Beetle-ESP32C3.bin" --target "$GITHUB_SHA" --latest --title "LightWeight $tag" --notes "DFRobot Beetle ESP32-C3 · BLE OTA"
